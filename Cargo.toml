@@ -6,13 +6,14 @@ edition = "2021"
 [lib]
 name = "fleet_opt_core"
 crate-type = ["cdylib"]
-path = "rust_src/lib.rs"
+path = "rust_src_new/lib.rs"
 
 [dependencies]
 pyo3 = { version = "0.22", features = ["extension-module"] }
 rayon = "1.10"
 numpy = "0.22"
 rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4.3"
 indexmap = "2"
 indicatif = "0.17"
 

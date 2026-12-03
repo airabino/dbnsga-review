@@ -1,7 +1,7 @@
 [
     {
         "type": "SRBEV",
-        "supply_types": ["AC-PLUG", "DC-PLUG", "DC-PANTO"],
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
         "capacity": 1584000000.0,
         "energy_capacity": 1584000000.0,
         "resupply_rate": 450000.0,
@@ -17,7 +17,7 @@
     },
     {
         "type": "MRBEV",
-        "supply_types": ["AC-PLUG", "DC-PLUG", "DC-PANTO"],
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
         "capacity": 1980000000.0,
         "energy_capacity": 1980000000.0,
         "resupply_rate": 450000.0,
@@ -33,7 +33,7 @@
     },
     {
         "type": "LRBEV",
-        "supply_types": ["AC-PLUG", "DC-PLUG", "DC-PANTO"],
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
         "capacity": 2376000000.0,
         "energy_capacity": 2376000000.0,
         "resupply_rate": 450000.0,
@@ -60,7 +60,8 @@
         "annual_cost": 50000,
         "disposal_cost": 0,
         "service_periods": 12,
-        "operational_cost": 0.005555555555555556
+        "operational_cost": 0.005555555555555556,
+        "probability": 1
     },
     {
         "type": "ICEV",
@@ -75,6 +76,7 @@
         "annual_cost": 20800,
         "disposal_cost": 0,
         "service_periods": 12,
-        "operational_cost": 0.005555555555555556
+        "operational_cost": 0.005555555555555556,
+        "probability": 1
     }
 ]

@@ -7,7 +7,7 @@ from collections import defaultdict
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.transforms import Bbox
 
-import src as src
+import src_new as src
 
 style = {
     'rcparams': {
@@ -53,6 +53,8 @@ def generations_plot(ax, generations, xkey, ykey, **kwargs):
 
     color = '#cccccc'
 
+    zorder = 100
+
     if initial:
 
         labels.append(f'Initial Population')
@@ -90,6 +92,8 @@ def generations_plot(ax, generations, xkey, ykey, **kwargs):
 
     ax.dataLim = Bbox.null()
 
+    zorder = 0
+
     for jdx, idx in enumerate(show):
 
         idx = int(idx)
@@ -118,19 +122,19 @@ def generations_plot(ax, generations, xkey, ykey, **kwargs):
 
         anc = ax.scatter(
             x[non_compliant_indices] / 1e6, y[non_compliant_indices],
-            ec = 'k', lw = .5,
+            ec = 'k', lw = .5, alpha = 1,
             fc = color, zorder = zorder, marker = 'X'
         )
 
         ac = ax.scatter(
             x[compliant_indices] / 1e6, y[compliant_indices],
-            ec = 'k', lw = .5,
+            ec = 'k', lw = .5, alpha = 1,
             fc = color, zorder = zorder + 1,
         )
 
         ap = ax.scatter(
             x[pareto_indices] / 1e6, y[pareto_indices],
-            ec = 'k', lw = .5,
+            ec = 'k', lw = .5, alpha = 1,
             fc = color, zorder = zorder + 2, marker = 's'
         )
 
@@ -167,17 +171,25 @@ def vehicles_scatter_pie(ax, population, **kwargs):
 
     solutions = [p for p in population.values() if (p['rank'] <= rank)]
 
+    # print(len(solutions))
+
     indices = src.optimization.n_highest_spread(
         [list(s['fitness'].values()) for s in solutions], n_shown,
     )
     solutions = [solutions[i] for i in indices]
 
+    # print(len(solutions))
+
     indices = np.argsort([list(s['fitness'].values())[0] for s in solutions])
     solutions = [solutions[i] for i in indices]
+
+    # print(len(solutions))
 
     x, y = np.array(
             [list(s['fitness'].values()) for s in solutions]
         ).T
+
+    # print(x, y)
     
     p = {k: [] for k in keys}
 
@@ -208,6 +220,8 @@ def vehicles_scatter_pie(ax, population, **kwargs):
         'labels': list(p.keys()),
         'colors': cmap.colors(np.linspace(0, 1, len(p))),
     }
+
+    # print(pl, s)
 
     _ = src.plot.plot_scatter_pie(ax, x / 1e6, y, pl, s, **kw)
     

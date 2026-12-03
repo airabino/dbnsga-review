@@ -1,16 +1,39 @@
 """
-rust_bridge.py — Converts the Python Network data model into the flat array
-format expected by fleet_opt_core.RustNetwork.
+rust_bridge.py — Converts the Python Network data model (src_new) into the
+flat array format expected by fleet_opt_core.RustNetwork built from
+rust_src_new, and converts Rust results back.
+
+This is the replacement for src_new/rust_bridge.py (which still targets the
+rust_src_old interface). It uses relative imports, so it is meant to live at
+src_new/rust_bridge.py.
 
 This module is the only place that knows about both the Python data model
-(NetworkX graphs, Vehicle_Type / Port_Type objects, objective classes) and
-the Rust interface. The existing Network class and example scripts are
-not modified.
+(NetworkX graphs, Vehicle_Type / Port_Type objects, objective and constraint
+classes) and the Rust interface.
 
 Usage:
-    from src.rust_bridge import build_rust_network
+    from src_new.rust_bridge import (
+        build_rust_network, hot_start, rust_pop_to_python_format,
+        )
     rust_net, index_maps = build_rust_network(network)
     print(rust_net.status())
+
+    # Initial population, either generated (Network.cold_start) ...
+    initial = rust_net.cold_start(
+        population_size=150, seed=0,
+        greedy=True,                                       # default
+        dirichlet_alpha_min=0.05, dirichlet_alpha_max=0.5, # defaults
+        )
+    # ... or rebuilt from name-keyed solution dicts (Network.hot_start),
+    # e.g. the output of rust_pop_to_python_format():
+    # initial = hot_start(rust_net, pop_dict, index_maps)
+
+    population, generations = rust_net.optimize(
+        initial, max_iter=300, population_size=150,
+        mutation_probability=0.01, crossover_probability=0.5, seed=0,
+        preserve_pareto=True, # default; False keeps no unmutated first front
+        )
+    pop_dict = rust_pop_to_python_format(population, index_maps)
 """
 
 import numpy as np
@@ -20,16 +43,19 @@ from .optimization import Solution
 
 # ---------------------------------------------------------------------------
 # Objective class name → Rust ObjectiveKind string
+# (Daily_Cost_Detailed is not supported by the Rust core.)
 # ---------------------------------------------------------------------------
 _OBJECTIVE_KIND_MAP = {
-    'Initial_Cost':          'InitialCost',
-    'Daily_Cost':            'DailyCost',
-    'Capital_Cost':          'Capital',
-    'Operational_Cost':     'Operational',
-    'Emissions_Cost':        'Emissions',
-    'Minimize_Fleet_Portion':'FleetPortion',
-    'Total_Cost':            'TotalCost',
+    'Capital_Cost':           'Capital',
+    'Operational_Cost':       'Operational',
+    'Minimize_Fleet_Portion': 'FleetPortion',
+    'Total_Cost':             'TotalCost',
 }
+
+# Constraint classes supported by the Rust core
+_SUPPORTED_CONSTRAINTS = ('Fleet_Portion', 'Port_Limit', 'Lot_Size_Limit')
+
+_NO_LIMIT = 2**63 - 1  # maps to usize::MAX in Rust
 
 def _objective_params(obj):
     """Extract numeric parameters from a Python objective instance."""
@@ -38,8 +64,6 @@ def _objective_params(obj):
         params['discount_rate'] = float(obj.discount_rate)
     if hasattr(obj, 'schedules_per_period'):
         params['schedules_per_period'] = float(obj.schedules_per_period)
-    if hasattr(obj, 'emissions_cost'):
-        params['emissions_cost'] = float(obj.emissions_cost)
     return params
 
 def build_rust_network(network):
@@ -52,24 +76,20 @@ def build_rust_network(network):
 
     Parameters
     ----------
-    network : src.optimization.network.Network
+    network : src_new.optimization.network.Network
 
     Returns
     -------
     rust_net : fleet_opt_core.RustNetwork
     index_maps : dict
         Bidirectional mappings between string IDs and integer indices,
-        needed to reconstruct Python Solution objects from Rust output
-        in Step 5.
+        needed to translate Rust output back into Python solutions.
     """
     trips_graph     = network.trips
     locations_graph = network.locations
 
     # -----------------------------------------------------------------------
     # 1. Location index mapping
-    #    Assign a stable integer index to each location node.
-    #    Depots must be at indices matching network.depots ordering so that
-    #    Rust's depot_sentinel encoding (n_trips + depot_idx) is consistent.
     # -----------------------------------------------------------------------
     location_nodes = list(locations_graph.nodes)
     loc_to_idx = {loc: i for i, loc in enumerate(location_nodes)}
@@ -91,7 +111,16 @@ def build_rust_network(network):
             distance_matrix[i, j] = attrs.get('distance', 0.0)
 
     # -----------------------------------------------------------------------
-    # 3. Trip index mapping and attribute arrays
+    # 3. Vehicle and supply type index mappings
+    # -----------------------------------------------------------------------
+    vehicle_type_names = list(network.vehicle_types.keys())
+    vt_name_to_idx     = {name: i for i, name in enumerate(vehicle_type_names)}
+
+    supply_type_names = list(network.supply_types.keys())
+    st_name_to_idx    = {name: i for i, name in enumerate(supply_type_names)}
+
+    # -----------------------------------------------------------------------
+    # 4. Trip index mapping and attribute arrays
     # -----------------------------------------------------------------------
     trip_nodes  = list(trips_graph.nodes)
     trip_to_idx = {trip: i for i, trip in enumerate(trip_nodes)}
@@ -103,6 +132,7 @@ def build_rust_network(network):
     trip_durations              = np.zeros(n_trips, dtype=np.float64)
     trip_start_location_indices = np.zeros(n_trips, dtype=np.int64)
     trip_end_location_indices   = np.zeros(n_trips, dtype=np.int64)
+    trip_vehicle_types          = []  # list[list[int]]
 
     for trip_id, idx in trip_to_idx.items():
         attrs = trips_graph._node[trip_id]
@@ -113,10 +143,14 @@ def build_rust_network(network):
         trip_start_location_indices[idx] = loc_to_idx[attrs['start_location']]
         trip_end_location_indices[idx]   = loc_to_idx[attrs['finish_location']]
 
+        # Mirrors Network.trip_vehicle_types (all types when not restricted)
+        trip_vehicle_types.append([
+            vt_name_to_idx[name]
+            for name in attrs.get('vehicle_types', vehicle_type_names)
+        ])
+
     # -----------------------------------------------------------------------
-    # 4. Trip adjacency edge lists
-    #    Extract all directed edges from the trips DiGraph as parallel
-    #    integer-index arrays (source, target).
+    # 5. Trip adjacency edge lists
     # -----------------------------------------------------------------------
     adj_source_list = []
     adj_target_list = []
@@ -130,33 +164,20 @@ def build_rust_network(network):
     adj_targets = np.array(adj_target_list, dtype=np.int64)
 
     # -----------------------------------------------------------------------
-    # 5. Depot location indices and sampling probabilities
-    #    network.depots is a list of location node IDs that are depots.
-    #    The order here defines depot_idx (0, 1, ...) used in Rust.
-    #    depot_probabilities mirrors Python's generate_depot() weighting.
+    # 6. Depot location indices and sampling weights
+    #    network.depots order defines depot_idx (0, 1, ...) used in Rust.
     # -----------------------------------------------------------------------
     depot_location_indices = [loc_to_idx[loc] for loc in network.depots]
-
-    depot_prob_raw = np.array(
-        [locations_graph._node[d].get('probability', 1.0) for d in network.depots],
-        dtype=np.float64,
+    depot_probabilities = np.array(
+        [network.depot_probabilities[d] for d in network.depots], dtype=np.float64,
     )
-    depot_probabilities = depot_prob_raw / depot_prob_raw.sum()
-
-    _depot_to_idx = {name: idx for idx, name in enumerate(network.depots)}
+    depot_to_idx = {name: idx for idx, name in enumerate(network.depots)}
 
     # -----------------------------------------------------------------------
-    # 6. Vehicle type arrays
+    # 7. Vehicle type arrays
     # -----------------------------------------------------------------------
-    vehicle_type_names = list(network.vehicle_types.keys())
-    vt_name_to_idx     = {name: i for i, name in enumerate(vehicle_type_names)}
-
-    # Port type index mapping is needed to build vt_supply_type_indices
-    port_type_names = list(network.port_types.keys())
-    pt_name_to_idx  = {name: i for i, name in enumerate(port_type_names)}
-
     n_vt = len(vehicle_type_names)
-    vt_capacities        = np.zeros(n_vt, dtype=np.float64)
+    vt_energy_capacities = np.zeros(n_vt, dtype=np.float64)
     vt_resupply_rates    = np.zeros(n_vt, dtype=np.float64)
     vt_consumptions      = np.zeros(n_vt, dtype=np.float64)
     vt_emissions         = np.zeros(n_vt, dtype=np.float64)
@@ -167,11 +188,11 @@ def build_rust_network(network):
     vt_service_periods   = np.zeros(n_vt, dtype=np.int64)
     vt_operational_costs = np.zeros(n_vt, dtype=np.float64)
     vt_supply_type_indices = []  # list[list[int]]
-    vt_prob_raw            = np.zeros(n_vt, dtype=np.float64)
+    vt_probabilities     = np.zeros(n_vt, dtype=np.float64)
 
     for name, i in vt_name_to_idx.items():
         vt = network.vehicle_types[name]
-        vt_capacities[i]        = vt.capacity
+        vt_energy_capacities[i] = vt.energy_capacity
         vt_resupply_rates[i]    = vt.resupply_rate
         vt_consumptions[i]      = vt.consumption
         vt_emissions[i]         = vt.emissions
@@ -182,55 +203,48 @@ def build_rust_network(network):
         vt_service_periods[i]   = vt.service_periods
         vt_operational_costs[i] = vt.operational_cost
         vt_supply_type_indices.append(
-            [pt_name_to_idx[pt] for pt in vt.supply_types]
+            [st_name_to_idx[st] for st in vt.supply_types]
         )
-        vt_prob_raw[i] = float(getattr(vt, 'probability', 1.0))
-
-    # Normalize to a proper probability distribution (mirrors Python's generate_equipment)
-    vt_probabilities = vt_prob_raw / vt_prob_raw.sum()
-    # print(vt_probabilities)
-
-    # vt_probabilities = np.random.default_rng().uniform(0, 1, size = len(vt_probabilities))
-    # vt_probabilities /= vt_probabilities.sum()
-
-    # print(vt_probabilities)
+        vt_probabilities[i] = float(network.vehicle_type_probabilities[name])
 
     # -----------------------------------------------------------------------
-    # 7. Port type arrays
+    # 8. Supply type arrays
     # -----------------------------------------------------------------------
-    n_pt = len(port_type_names)
-    pt_resupply_rates    = np.zeros(n_pt, dtype=np.float64)
-    pt_operating_times   = np.zeros(n_pt, dtype=np.float64)
-    pt_efficiencies      = np.zeros(n_pt, dtype=np.float64)
-    pt_fixed_costs       = np.zeros(n_pt, dtype=np.float64)
-    pt_unit_costs        = np.zeros(n_pt, dtype=np.float64)
-    pt_annual_costs      = np.zeros(n_pt, dtype=np.float64)
-    pt_disposal_costs    = np.zeros(n_pt, dtype=np.float64)
-    pt_service_periods   = np.zeros(n_pt, dtype=np.int64)
-    pt_operational_costs = np.zeros(n_pt, dtype=np.float64)
-    pt_emissions         = np.zeros(n_pt, dtype=np.float64)
+    n_st = len(supply_type_names)
+    st_resupply_rates    = np.zeros(n_st, dtype=np.float64)
+    st_operating_times   = np.zeros(n_st, dtype=np.float64)
+    st_efficiencies      = np.zeros(n_st, dtype=np.float64)
+    st_fixed_costs       = np.zeros(n_st, dtype=np.float64)
+    st_unit_costs        = np.zeros(n_st, dtype=np.float64)
+    st_annual_costs      = np.zeros(n_st, dtype=np.float64)
+    st_disposal_costs    = np.zeros(n_st, dtype=np.float64)
+    st_service_periods   = np.zeros(n_st, dtype=np.int64)
+    st_operational_costs = np.zeros(n_st, dtype=np.float64)
+    st_emissions         = np.zeros(n_st, dtype=np.float64)
+    st_probabilities     = np.zeros(n_st, dtype=np.float64)
 
-    for name, i in pt_name_to_idx.items():
-        pt = network.port_types[name]
-        pt_resupply_rates[i]    = pt.resupply_rate
-        pt_operating_times[i]   = pt.operating_time
-        pt_efficiencies[i]      = pt.efficiency
-        pt_fixed_costs[i]       = pt.fixed_cost
-        pt_unit_costs[i]        = pt.unit_cost
-        pt_annual_costs[i]      = pt.annual_cost
-        pt_disposal_costs[i]    = pt.disposal_cost
-        pt_service_periods[i]   = pt.service_periods
-        pt_operational_costs[i] = pt.operational_cost
-        pt_emissions[i]         = getattr(pt, 'emissions', 0.0)
+    for name, i in st_name_to_idx.items():
+        st = network.supply_types[name]
+        st_resupply_rates[i]    = st.resupply_rate
+        st_operating_times[i]   = st.operating_time
+        st_efficiencies[i]      = st.efficiency
+        st_fixed_costs[i]       = st.fixed_cost
+        st_unit_costs[i]        = st.unit_cost
+        st_annual_costs[i]      = st.annual_cost
+        st_disposal_costs[i]    = st.disposal_cost
+        st_service_periods[i]   = st.service_periods
+        st_operational_costs[i] = st.operational_cost
+        st_emissions[i]         = st.emissions
+        st_probabilities[i]     = float(network.supply_type_probabilities[name])
 
     # -----------------------------------------------------------------------
-    # 8. Objective configuration
+    # 9. Objective configuration
     # -----------------------------------------------------------------------
     objective_kinds                  = []
-    objective_params_list             = []
-    objective_included_types          = []
-    objective_depot_capacity_pricing  = []
-    objective_names                   = list(network.objectives.keys())
+    objective_params_list            = []
+    objective_included_types         = []
+    objective_depot_capacity_pricing = []
+    objective_names                  = list(network.objectives.keys())
 
     for obj in network.objectives.values():
         class_name = type(obj).__name__
@@ -258,150 +272,256 @@ def build_rust_network(network):
         ])
 
     # -----------------------------------------------------------------------
-    # 9. Constraint configuration
-    #    Extract Fleet_Portion parameters; Energy is handled implicitly
-    #    inside the Rust solve pipeline (tour splitting).
+    # 10. Constraint configuration (penalty-based, src_new/constraint.py)
+    #     At most one constraint of each class is supported.
     # -----------------------------------------------------------------------
+    fleet_portion_active   = False
     fleet_portion_included = []
     fleet_portion_min      = 0.0
-    _NO_LIMIT              = 2**63 - 1  # maps to usize::MAX in Rust
-    port_limits            = [_NO_LIMIT] * len(network.depots)
-    lot_size_limits        = [_NO_LIMIT] * len(network.depots)
+    fleet_portion_penalty  = 0.0
+    port_limits            = []
+    port_limit_penalty     = 0.0
+    lot_size_limits        = []
+    lot_size_limit_penalty = 0.0
+
+    seen_constraints = set()
 
     for constraint in network.constraints.values():
-        if hasattr(constraint, 'included') and hasattr(constraint, 'portion'):
+        class_name = type(constraint).__name__
+
+        if class_name not in _SUPPORTED_CONSTRAINTS:
+            raise ValueError(
+                f"Constraint class '{class_name}' is not supported by the Rust core. "
+                f"Supported: {list(_SUPPORTED_CONSTRAINTS)}"
+            )
+        if class_name in seen_constraints:
+            raise ValueError(
+                f"The Rust core supports at most one '{class_name}' constraint."
+            )
+        seen_constraints.add(class_name)
+
+        if class_name == 'Fleet_Portion':
+            fleet_portion_active   = True
             fleet_portion_included = [
                 vt_name_to_idx[name]
                 for name in constraint.included
                 if name in vt_name_to_idx
             ]
-            fleet_portion_min = float(constraint.portion)
-        elif type(constraint).__name__ == 'Port_Limit' and hasattr(constraint, 'sizes'):
+            fleet_portion_min     = float(constraint.portion)
+            fleet_portion_penalty = float(constraint.penalty)
+
+        elif class_name == 'Port_Limit':
+            port_limits = [_NO_LIMIT] * len(network.depots)
             for depot_name, limit in constraint.sizes.items():
-                if depot_name in _depot_to_idx:
-                    port_limits[_depot_to_idx[depot_name]] = int(limit)
-        elif type(constraint).__name__ == 'Lot_Size_Limit' and hasattr(constraint, 'sizes'):
+                if depot_name in depot_to_idx and np.isfinite(limit):
+                    port_limits[depot_to_idx[depot_name]] = int(limit)
+            port_limit_penalty = float(constraint.penalty)
+
+        elif class_name == 'Lot_Size_Limit':
+            lot_size_limits = [_NO_LIMIT] * len(network.depots)
             for depot_name, limit in constraint.sizes.items():
-                if depot_name in _depot_to_idx:
-                    lot_size_limits[_depot_to_idx[depot_name]] = int(limit)
+                if depot_name in depot_to_idx and np.isfinite(limit):
+                    lot_size_limits[depot_to_idx[depot_name]] = int(limit)
+            lot_size_limit_penalty = float(constraint.penalty)
 
     # -----------------------------------------------------------------------
-    # 10. Construct RustNetwork (crosses PyO3 boundary once)
+    # 11. Construct RustNetwork (crosses PyO3 boundary once)
     # -----------------------------------------------------------------------
     rust_net = fleet_opt_core.RustNetwork(
         trip_starts, trip_finishes, trip_distances, trip_durations,
         trip_start_location_indices, trip_end_location_indices,
+        trip_vehicle_types,
         adj_sources, adj_targets,
         duration_matrix, distance_matrix,
         depot_location_indices,
         depot_probabilities,
-        vt_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
+        vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
         vt_fixed_costs, vt_unit_costs, vt_annual_costs, vt_disposal_costs,
         vt_service_periods, vt_operational_costs, vt_supply_type_indices,
         vt_probabilities,
-        pt_resupply_rates, pt_operating_times, pt_efficiencies,
-        pt_fixed_costs, pt_unit_costs, pt_annual_costs, pt_disposal_costs,
-        pt_service_periods, pt_operational_costs, pt_emissions,
+        st_resupply_rates, st_operating_times, st_efficiencies,
+        st_fixed_costs, st_unit_costs, st_annual_costs, st_disposal_costs,
+        st_service_periods, st_operational_costs, st_emissions,
+        st_probabilities,
         objective_kinds, objective_params_list, objective_included_types,
         objective_depot_capacity_pricing, objective_names,
-        fleet_portion_included, fleet_portion_min,
-        port_limits, lot_size_limits,
+        fleet_portion_active, fleet_portion_included,
+        fleet_portion_min, fleet_portion_penalty,
+        port_limits, port_limit_penalty,
+        lot_size_limits, lot_size_limit_penalty,
+        bool(network.lamarckian),
     )
 
     # -----------------------------------------------------------------------
-    # 11. Return index mappings for Step 5 result reconstruction
-    #     When Rust returns the final population as integer arrays, these
-    #     maps translate back to the string IDs Python expects.
+    # 12. Return index mappings for result reconstruction
     # -----------------------------------------------------------------------
     index_maps = {
         'trip_to_idx':    trip_to_idx,
         'idx_to_trip':    {v: k for k, v in trip_to_idx.items()},
         'vt_name_to_idx': vt_name_to_idx,
         'idx_to_vt_name': {v: k for k, v in vt_name_to_idx.items()},
-        'pt_name_to_idx': pt_name_to_idx,
-        'idx_to_pt_name': {v: k for k, v in pt_name_to_idx.items()},
+        'st_name_to_idx': st_name_to_idx,
+        'idx_to_st_name': {v: k for k, v in st_name_to_idx.items()},
         'loc_to_idx':     loc_to_idx,
         'idx_to_loc':     {v: k for k, v in loc_to_idx.items()},
-        # depot_order[depot_idx] → depot name.
-        # Rust returns start_depot and end_depot as integer index arrays;
-        # translate with: depot_name = index_maps['depot_order'][depot_idx]
-        'depot_order': network.depots,
-        'n_trips': rust_net.n_trips(),
-        'n_depots': rust_net.n_depots(),
-        'obj_names': list(network.objectives.keys()),
-        'vt_names': list(network.vehicle_types.keys()),
-        'pt_names': list(network.port_types.keys()),
-        'multi_depot': rust_net.n_depots() > 1,
+        # depot_order[depot_idx] → depot name
+        'depot_order':    list(network.depots),
+        'depot_to_idx':   depot_to_idx,
+        'n_trips':        rust_net.n_trips(),
+        'n_depots':       rust_net.n_depots(),
+        'obj_names':      list(network.objectives.keys()),
+        'vt_names':       vehicle_type_names,
+        'st_names':       supply_type_names,
+        'multi_depot':    rust_net.n_depots() > 1,
     }
 
     return rust_net, index_maps
 
+def python_pop_to_rust_format(population, index_maps):
+    """
+    Convert Python solutions (Solution objects or dicts with the keys
+    successors, vehicle_type, supply_type, depot) into the integer gene dicts
+    accepted by RustNetwork.hot_start(). Mirrors the inputs of
+    Network.hot_start(). `population` may be a list, or a dict of solutions
+    keyed by index as returned by rust_pop_to_python_format().
+    """
+
+    if isinstance(population, dict):
+        population = list(population.values())
+
+    trip_to_idx = index_maps['trip_to_idx']
+    idx_to_trip = index_maps['idx_to_trip']
+    vt_to_idx   = index_maps['vt_name_to_idx']
+    st_to_idx   = index_maps['st_name_to_idx']
+    depot_idx   = index_maps['depot_to_idx']
+    n_trips     = index_maps['n_trips']
+
+    def get(solution, key):
+        return solution[key] if isinstance(solution, dict) else getattr(solution, key)
+
+    output = []
+    for solution in population:
+        successors   = get(solution, 'successors')
+        vehicle_type = get(solution, 'vehicle_type')
+        supply_type  = get(solution, 'supply_type')
+        depot        = get(solution, 'depot')
+
+        trips = [idx_to_trip[i] for i in range(n_trips)]
+
+        output.append({
+            'successors': [
+                n_trips if successors[t] == 'depot' else trip_to_idx[successors[t]]
+                for t in trips
+            ],
+            'vehicle_type': [vt_to_idx[vehicle_type[t]] for t in trips],
+            'supply_type':  [st_to_idx[supply_type[t]] for t in trips],
+            'depot':        [depot_idx[depot[t]] for t in trips],
+        })
+
+    return output
+
+def hot_start(rust_net, data, index_maps):
+    """
+    Rebuild an initial population for RustNetwork.optimize() from name-keyed
+    solution data. Mirrors Network.hot_start().
+
+    Parameters
+    ----------
+    rust_net : fleet_opt_core.RustNetwork
+    data : list or dict
+        Solutions with the fields successors, vehicle_type, supply_type and
+        depot, keyed by trip id with names as values (src_new's Solution
+        format), as Solution objects or dicts. A dict keyed by solution index,
+        as returned by rust_pop_to_python_format(), is also accepted.
+    index_maps : dict
+        From build_rust_network().
+
+    Returns
+    -------
+    fleet_opt_core.RustPopulation
+    """
+    return rust_net.hot_start(python_pop_to_rust_format(data, index_maps))
+
 def rust_pop_to_python_format(rust_population, index_maps):
     """
-    Convert Rust optimize() output into dicts accepted by Solution.from_data().
+    Convert Rust optimize() output into dicts keyed by solution index, with
+    genes translated back to the names used by src_new's Solution:
 
-    Gene mapping:
-      successors : int idx → trip_id string; values >= N_TRIPS → 'depot'
-      equipment  : vt_idx  → vt_name string
-      supply_type: pt_idx  → pt_name string
-      depot      : start_depot_idx → depot_name  (Python single-depot gene)
+      successors  : trip idx → trip_id; values >= n_trips → 'depot'
+      vehicle_type: vt idx   → vehicle type name
+      supply_type : st idx   → supply type name
+      depot       : depot idx → depot name
     """
 
-    idx_to_trip  = index_maps['idx_to_trip']
-    idx_to_vt    = index_maps['idx_to_vt_name']
-    idx_to_pt    = index_maps['idx_to_pt_name']
-    depot_order  = index_maps['depot_order'] 
+    idx_to_trip = index_maps['idx_to_trip']
+    idx_to_vt   = index_maps['idx_to_vt_name']
+    idx_to_st   = index_maps['idx_to_st_name']
+    depot_order = index_maps['depot_order']
+    n_trips     = index_maps['n_trips']
 
     output = {}
     for sol_idx, sol in enumerate(rust_population):
         successors = {
-            idx_to_trip[i]: ('depot' if s >= index_maps['n_trips'] else idx_to_trip[s])
+            idx_to_trip[i]: ('depot' if s >= n_trips else idx_to_trip[s])
             for i, s in enumerate(sol['successors'])
         }
-        equipment = {
-            idx_to_trip[i]: idx_to_vt[v] for i, v in enumerate(sol['equipment'])
+        vehicle_type = {
+            idx_to_trip[i]: idx_to_vt[v] for i, v in enumerate(sol['vehicle_type'])
         }
         supply_type = {
-            idx_to_trip[i]: idx_to_pt[v] for i, v in enumerate(sol['supply_type'])
+            idx_to_trip[i]: idx_to_st[v] for i, v in enumerate(sol['supply_type'])
         }
-        # start_depot gene → Python depot name (used by _voting and _tour_information)
         depot = {
-            idx_to_trip[i]: depot_order[d]
-            for i, d in enumerate(sol['start_depot'])
+            idx_to_trip[i]: depot_order[d] for i, d in enumerate(sol['depot'])
         }
         fitness = {
             name: sol['fitness'][j] for j, name in enumerate(index_maps['obj_names'])
         }
         output[sol_idx] = {
-            'rank':        sol['rank'],
-            'age':         sol['age'],
-            'feasible':    sol['feasible'],
-            'compliant':   sol['compliant'],
-            'fitness':     fitness,
-            'successors':  successors,
-            'equipment':   equipment,
-            'supply_type': supply_type,
-            'depot':       depot,
+            'rank':         sol['rank'],
+            'age':          sol['age'],
+            'feasible':     sol['feasible'],
+            'penalty':      sol['penalty'],
+            'fitness':      fitness,
+            'successors':   successors,
+            'vehicle_type': vehicle_type,
+            'supply_type':  supply_type,
+            'depot':        depot,
         }
     return output
 
 def resolve_pareto_front(network, pop_dict, index_maps, max_solutions = 40, rank = 0):
     """
-    Re-solve rank-0 compliant solutions through the Python pipeline to
-    recover full tour / vehicle / port data. Returns solved Solution objects
-    sorted by ascending first objective.
+    Re-solve feasible solutions with rank <= `rank` through the Python
+    pipeline to recover full tour / vehicle / port data. Returns solved
+    Solution objects sorted by ascending first objective.
 
-    from_data() calls solve+evaluate but leaves solution.rank=None (Solution.__init__
-    default). rank_population() is called here to assign proper ranks so that
-    population_to_dict() produces 'rank': 0 entries that downstream filters expect.
+    Solutions are rebuilt the way Network.hot_start() does, then solved and
+    evaluated; rank_population() assigns their ranks.
     """
     front = sorted(
-        [v for v in pop_dict.values() if v['rank'] <= rank],
+        [
+            v for v in pop_dict.values()
+            if v['feasible'] and v['rank'] is not None and v['rank'] <= rank
+        ],
         key=lambda s: s['fitness'][index_maps['obj_names'][0]]
     )
     stride = max(1, len(front) // max_solutions)
     front  = front[::stride]
-    solutions = [Solution(network).from_data(network, data) for data in front]
+
+    solutions = []
+    for data in front:
+        solution = Solution(
+            network,
+            successors=dict(data['successors']),
+            vehicle_type=dict(data['vehicle_type']),
+            supply_type=dict(data['supply_type']),
+            depot=dict(data['depot']),
+            )
+        solution.solve(network)
+        solution.evaluate(network)
+        solutions.append(solution)
+
     network.rank_population(solutions)
     print(f'Re-solved {len(solutions)} Pareto-front solutions with Python.')
     return solutions

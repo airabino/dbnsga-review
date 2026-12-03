@@ -67,6 +67,23 @@ def pick_one_from_each_weighted(data, rng, shuffle=False):
 
     return [items[i] for i in idx]
 
+def most_common(data):
+
+    if len(data) == 1:
+
+        return data[0]
+
+    else:
+
+        try:
+
+            return Counter(data).most_common(1)[0][0]
+
+        except:
+
+            print(data)
+            print(Counter(data).most_common(1))
+
 class Solution():
 
     idx = 0
@@ -88,19 +105,203 @@ class Solution():
         self.ports = defaultdict(list)
         self.fitness = {}
         self.penalty = 0
-        self.rank = None
+        self.feasible = True
+        self.rank = sys.maxsize
+        self.prior_rank = sys.maxsize
         self.age = 0
 
-    def generate(self, network, rng = None):
+        self.dirichlet_alpha_min = kwargs.get('dirichlet_alpha_min', 0.05)
+        self.dirichlet_alpha_max = kwargs.get('dirichlet_alpha_max', 0.5)
+
+    def empty_copy(self, network):
+
+        new_copy = Solution(
+            network,
+            successors=deepcopy(self.successors),
+            vehicle_type=deepcopy(self.vehicle_type),
+            supply_type=deepcopy(self.supply_type),
+            depot=deepcopy(self.depot),
+            )
+
+        return new_copy
+
+    def update_rank(self, new_rank):
+        '''
+        Sets rank and updates prior rank
+        '''
+
+        self.prior_rank = self.rank
+        self.rank = new_rank
+
+    def initialize_cw_greedy1(self, network, rng=None):
+        '''
+        Using modified Clarke-Wright greedy optimal method to provide an initial
+        successors structure
+        '''
+
+        if rng is None:
+
+            rng = np.random.default_rng()\
+
+        check = lambda s, t: (
+            (self.depot[s] == self.depot[t]) &
+            (self.vehicle_type[s] == self.vehicle_type[t])
+            )
+
+        edges = [(s, t) for s, t in network.trips.edges if check(s, t)]
+
+        # Initially all tours are [d -> s -> d]
+        tours = {
+            s: [
+                [s],
+                self._tour_information(
+                    network, {'depot': self.depot[s], 'trips': [s]}
+                )['distance']
+                ] for s in network.trips.nodes
+            }
+
+        savings = []
+        c = count()
+
+        for s, t in edges:
+
+            saved_distance = (
+                tours[s][1] + tours[t][1] -
+                self._tour_information(
+                    network, {'depot': self.depot[s], 'trips': [s, t]}
+                    )['distance']
+                )
+
+            heappush(savings, (saved_distance, next(c), s, t))
+
+        k = 0
+
+        veh_max_range = (
+            network.vehicle_types[self.vehicle_type[s]].energy_capacity /
+            network.vehicle_types[self.vehicle_type[s]].consumption
+            )
+
+        # print(veh_max_range)
+
+        while savings:
+
+            saved_distance, _, s, t = heappop(savings)
+
+            if (not s in tours) or (not t in tours):
+
+                continue
+
+            if tours[s][1] + tours[t][1] - saved_distance <= veh_max_range:
+
+                target_tour = tours.pop(t)
+
+                tours[s][0] = tours[s][0] + target_tour[0]
+                tours[s][1] = tours[s][1] + target_tour[1] - saved_distance
+
+        self.successors = {s: 'depot' for s in network.trips.nodes}
+
+        for tour in tours:
+            for s, t in pairwise(tour[0]):
+
+                self.successors[s] = t
+
+    def initialize_cw_greedy(self, network, rng=None):
+        '''
+        Using modified Clarke-Wright greedy optimal method to provide an initial
+        successors structure
+
+        The goal is to minimize total bus non-service time (transit + idle)
+        '''
+
+        if rng is None:
+
+            rng = np.random.default_rng()\
+
+        # Edges are possible where depots and vehicle types match
+        check = lambda s, t: (
+            (self.depot[s] == self.depot[t]) &
+            (self.vehicle_type[s] == self.vehicle_type[t])
+            )
+
+        edges = [(s, t) for s, t in network.trips.edges if check(s, t)]
+
+        # Initially all tours are [d -> s -> d]
+        tours = {
+            s: {
+                'trips': [s],
+                **self._tour_information(
+                    network, {'depot': self.depot[s], 'trips': [s]}
+                )
+                } for s in network.trips.nodes
+            }
+
+        savings = []
+        c = count()
+
+        for s, t in edges:
+
+            d = self.depot[s]
+
+            combined = self._tour_information(
+                network, {'depot': self.depot[s], 'trips': [s, t]}
+                )
+
+            saved_cost = tours[s]['nsd'] + tours[t]['nsd'] - combined['nsd']
+
+            saved_distance = (
+                tours[s]['distance'] + tours[t]['distance'] - combined['distance']
+                )
+
+            heappush(savings, (saved_cost, next(c), saved_distance, s, t))
+
+        k = 0
+
+        veh_max_range = (
+            network.vehicle_types[self.vehicle_type[s]].energy_capacity /
+            network.vehicle_types[self.vehicle_type[s]].consumption
+            )
+
+        # print(veh_max_range)
+
+        for _ in range(len(savings)):
+
+            saved_cost, _, saved_distance, s, t = heappop(savings)
+
+            if (not s in tours) or (not t in tours):
+
+                continue
+
+            if tours[s]['distance'] + tours[t]['distance'] - saved_distance <= veh_max_range:
+
+                target_tour = tours.pop(t)
+
+                tours[s]['trips'] = tours[s]['trips'] + target_tour['trips']
+                tours[s]['distance'] = tours[s]['distance'] + target_tour['distance'] - saved_distance
+
+        self.successors = {s: 'depot' for s in network.trips.nodes}
+
+        for tour in tours:
+            for s, t in pairwise(tour[0]):
+
+                self.successors[s] = t
+
+    def generate(self, network, rng=None, greedy=True):
 
         if rng is None:
 
             rng = np.random.default_rng()
 
-        self.successors = self._generate_successors(network, rng = rng)
-        self.vehicle_type = self._generate_vehicle_type(network, rng = rng)
-        self.supply_type = self._generate_supply_type(network, rng = rng)
-        self.depot = self._generate_depot(network, rng = rng)
+        self.vehicle_type = self._generate_vehicle_type(network, rng=rng)
+        self.supply_type = self._generate_supply_type(network, rng=rng)
+        self.depot = self._generate_depot(network, rng=rng)
+
+        if greedy:
+
+            self.successors = self._generate_successors_greedy(network, rng=rng)
+
+        else:
+
+            self.successors = self._generate_successors(network, rng=rng)
 
         return self
     
@@ -110,30 +311,38 @@ class Solution():
         self.ports.clear()
         self.tours = None
         self.supply_events = None
+        self.penalty = 0
 
         # Recovering tours
         tours = self._tours()
         tours = self._voting(network, tours)
-        tours = self._vehicle_assignment(network, tours)
 
-        # Recovering supply events
-        supply_events = self._supply_events(tours)
-        supply_events = self._port_assignment(network, supply_events)
+        if tours:
 
-        self.tours = tours
-        self.supply_events = supply_events
+            tours = self._vehicle_assignment(network, tours)
+
+            # Recovering supply events
+            supply_events = self._supply_events(tours)
+            supply_events = self._port_assignment(network, supply_events)
+
+            self.tours = tours
+            self.supply_events = supply_events
+
+        else:
+
+            self.feasible = False
 
     def evaluate(self, network):
 
-        for k, objective in network.objectives.items():
+        if self.feasible:
 
-            self.fitness[k] = objective.evaluate_solution(network, self)
+            for k, objective in network.objectives.items():
 
-        self.penalty = 0
+                self.fitness[k] = objective.evaluate_solution(network, self)
 
-        for k, constraint in network.constraints.items():
+            for k, constraint in network.constraints.items():
 
-            self.penalty += constraint.evaluate(network, self)
+                self.penalty += constraint.evaluate(network, self)
 
         # print(len(self.tours))
     
@@ -250,7 +459,7 @@ class Solution():
 
         selected_sources = [
             s for i, s in enumerate(network.trips.nodes()) \
-            if rn_mutation[i] <= mutation_probability
+            if rn_mutation[i] <= mutation_probability / 2
             ]
 
         possible_targets = (
@@ -307,17 +516,60 @@ class Solution():
 
         selected_supply_type = pick_one_from_each_weighted(supply_type_choices, rng)
 
-        rn = rng.uniform(0, 1, size = len(self.vehicle_type))
+        rn = rng.uniform(0, 1, size = (2, len(self.vehicle_type)))
 
         for idx, source in enumerate(self.vehicle_type.keys()):
 
-            if rn[idx] <= mutation_probability:
+            if rn[0, idx] <= mutation_probability:
 
                 self.vehicle_type[source] = selected_vehicle_type[idx]
                 self.supply_type[source] = selected_supply_type[idx]
+
+            if rn[1, idx] <= mutation_probability:
+                
                 self.depot[source] = selected_depot[idx]
 
-    def _generate_successors(self, network, rng = None):
+    def _generate_successors_greedy(self, network, rng=None):
+        '''
+        Each trip receives the earliest-start successor that is available
+        '''
+
+        if rng is None:
+
+            rng = np.random.default_rng()
+
+        sources = set()
+        targets = set()
+        successors = {}
+
+        keys = list(network.trips.nodes)
+        rng.shuffle(keys)
+
+        for source in keys:
+
+            _adj = network.trips._adj[source]
+
+            if source in sources:
+
+                continue
+
+            potential_targets = [t for t in _adj.keys() if not t in targets] + ['depot']
+
+            potential_target_costs = (
+                [network.trips._node[t]['start'] \
+                for t in _adj.keys() if not t in targets] + [np.inf]
+                )
+
+            target = potential_targets[np.argsort(potential_target_costs)[0]]
+
+            successors[source] = target
+
+            sources.add(source)
+            targets.add(target)
+
+        return successors
+
+    def _generate_successors(self, network, rng=None):
 
         if rng is None:
 
@@ -349,15 +601,22 @@ class Solution():
 
         return successors
 
-    def _generate_vehicle_type(self, network, rng = None):
+    def _generate_vehicle_type(self, network, rng=None):
 
         if rng is None:
 
             rng = np.random.default_rng()
 
+        m = len(network.vehicle_types)
+        alpha = np.exp(rng.uniform(
+            np.log(self.dirichlet_alpha_min), np.log(self.dirichlet_alpha_max))
+        )
+        p =  rng.dirichlet(np.full(m, alpha))
+
         self.vehicle_type_probabilities = (
-            {k: rng.uniform(0, 1) for k, v in network.vehicle_types.items()}
+            {k: p[i] for i, k in enumerate(network.vehicle_types.keys())}
             )
+
         self.trip_vehicle_types = [
              [(k, self.vehicle_type_probabilities[k]) \
              for k in t.get('vehicle_types', network.vehicle_type_names)] \
@@ -370,7 +629,7 @@ class Solution():
 
         return vehicle_type
     
-    def _generate_supply_type(self, network, rng = None):
+    def _generate_supply_type(self, network, rng=None):
         '''
         For each peice of vehicle_type, pick one of the available supply types
         '''
@@ -379,14 +638,20 @@ class Solution():
 
             rng = np.random.default_rng()
 
+        m = len(network.supply_types)
+        alpha = np.exp(rng.uniform(
+            np.log(self.dirichlet_alpha_min), np.log(self.dirichlet_alpha_max))
+        )
+        p =  rng.dirichlet(np.full(m, alpha))
+
         self.supply_type_probabilities = (
-            {k: rng.uniform(0, 1) for k, v in network.supply_types.items()}
+            {k: p[i] for i, k in enumerate(network.supply_types.keys())}
             )
+
         self.trip_supply_types = [
              list(dict.fromkeys([(s, self.supply_type_probabilities[s]) \
-             for k in t.get('vehicle_types', network.vehicle_type_names) \
-             for s in network.vehicle_types[k].supply_types])) \
-             for _, t in network.trips.nodes(data=True)
+             for s in network.vehicle_types[self.vehicle_type[k]].supply_types])) \
+             for k, t in network.trips.nodes(data=True)
             ]
 
         selected = pick_one_from_each_weighted(self.trip_supply_types, rng, shuffle=False)
@@ -395,17 +660,17 @@ class Solution():
 
         return supply_type
 
-    def _generate_depot(self, network, rng = None):
+    def _generate_depot(self, network, rng=None):
 
         if rng is None:
 
             rng = np.random.default_rng()
 
-        p = (
-            np.array(list(network.depot_probabilities.values())) *
-            rng.uniform(0, 1, len(network.depots))
-            )
-        p /= p.sum()
+        m = len(network.depots)
+        alpha = np.exp(rng.uniform(
+            np.log(self.dirichlet_alpha_min), np.log(self.dirichlet_alpha_max))
+        )
+        p =  rng.dirichlet(np.full(m, alpha))
 
         selected = rng.choice(network.depots, size = len(network.trips.nodes), p=p)
 
@@ -463,9 +728,11 @@ class Solution():
 
             _, tour = heappop(heap)
 
+            # print(tour)
+
             # Voting on depot
             trip_depots = [self.depot[t] for t in tour['trips']]
-            selected_depot = Counter(trip_depots).most_common(1)[0][0]
+            selected_depot = most_common(trip_depots)
             tour['depot'] = selected_depot
 
             # Tour information
@@ -473,7 +740,7 @@ class Solution():
 
             # Voting on vehicle type
             trip_vehicle_types = [self.vehicle_type[t] for t in tour['trips']]
-            selected_vehicle_type = Counter(trip_vehicle_types).most_common(1)[0][0]
+            selected_vehicle_type = most_common(trip_vehicle_types)
             selected_vehicle_type_obj = network.vehicle_types[selected_vehicle_type]
 
             tour['vehicle_type'] = selected_vehicle_type
@@ -484,6 +751,12 @@ class Solution():
             # Checking tour energy feasibility
             if tour['energy'] > selected_vehicle_type_obj.energy_capacity:
 
+                if len(tour['trips']) <= 1:
+
+                    self.penalty = np.inf
+
+                    continue
+
                 remove = []
 
                 trips = tour['trips']
@@ -491,16 +764,20 @@ class Solution():
 
                 while tentative_tour_energy > selected_vehicle_type_obj.energy_capacity:
 
-                    tentative_tour = {'trips': trips[:-1]}
+                    if len(trips) <= 1:
+
+                        break
+
+                    tentative_tour = {'trips': trips[:-1], 'depot': tour['depot']}
                     tentative_tour = self._tour_information(network, tentative_tour)
                     tentative_tour_energy = (
                         selected_vehicle_type_obj.consumption * tentative_tour['distance']
                         )
-                    trips=trips[:-1]
                     remove.append(trips[-1])
+                    trips = trips[:-1]
 
                 heappush(heap, (next(c), {'trips': trips}))
-                heappush(heap, (next(c), {'trips': remove}))
+                heappush(heap, (next(c), {'trips': remove[::-1]}))
 
                 continue
             
@@ -529,7 +806,7 @@ class Solution():
                 [self.supply_type[t] for t in tour['trips'] \
                 if self.vehicle_type[t] == selected_vehicle_type]
                 )
-            selected_supply_type = Counter(trip_supply_types).most_common(1)[0][0]
+            selected_supply_type = most_common(trip_supply_types)
 
             tour['supply_type'] = selected_supply_type
             
@@ -759,8 +1036,8 @@ class Solution():
         )
 
         duration = 0
+        service_duration = 0
         distance = 0
-        # distances = []
 
         # First_depot_leg
         s_location = depot
@@ -770,6 +1047,7 @@ class Solution():
         distance += locations._adj[s_location][t_location].get('distance', 0)
 
         duration += trips._node[tour_trips[0]].get('duration', 0)
+        service_duration += trips._node[tour_trips[0]].get('duration', 0)
         distance += trips._node[tour_trips[0]].get('distance', 0)
 
         # Trips
@@ -782,6 +1060,7 @@ class Solution():
             distance += locations._adj[s_location][t_location].get('distance', 0)
 
             duration += trips._node[t].get('duration', 0)
+            service_duration += trips._node[t].get('duration', 0)
             distance += trips._node[t].get('distance', 0)
 
         # Second_depot_leg
@@ -795,6 +1074,7 @@ class Solution():
         tour['finish'] = tour_start + duration
         tour['distance'] = distance
         tour['duration'] = duration
+        tour['nsd'] = duration - service_duration
 
         return tour
 

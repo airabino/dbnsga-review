@@ -1,0 +1,10 @@
+--- a/src_new/rust_bridge.py
++++ b/src_new/rust_bridge.py
+@@ -31,6 +31,7 @@
+     population, generations = rust_net.optimize(
+         initial, max_iter=300, population_size=150,
+         mutation_probability=0.01, crossover_probability=0.5, seed=0,
++        preserve_pareto=True, # default; False keeps no unmutated first front
+         )
+     pop_dict = rust_pop_to_python_format(population, index_maps)
+ """

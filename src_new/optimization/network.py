@@ -14,6 +14,9 @@ from copy import copy
 from copy import deepcopy
 from tqdm import tqdm
 from shutil import get_terminal_size
+from collections import defaultdict
+
+from scipy.stats import qmc
 
 from .solution import Solution
 from .sorting import fast_non_dominated_sort
@@ -209,10 +212,17 @@ class Network():
 
             json.dump(data, file, indent = 4, cls = NpEncoder)
 
-    def cold_start(self, population_size=0, rng=None, disable_pb=False):
+    def cold_start(self, population_size=0, rng=None, disable_pb=False, **kwargs):
         '''
         Generate an initial population
         '''
+        dirichlet_alpha_min = kwargs.get('dirichlet_alpha_min', 0.05)
+        dirichlet_alpha_max = kwargs.get('dirichlet_alpha_max', 0.5)
+        greedy = kwargs.get('greedy', True)
+
+        if population_size % 2 != 0:
+
+            population_size += 1
 
         # Seeded random number generator
         if rng is None:
@@ -225,7 +235,12 @@ class Network():
         
         for i in _tqdm(range(population_size), disable=disable_pb, **TQDM_KWARGS):
 
-            population.append(Solution(self).generate(self, rng))
+            kw = {
+                'dirichlet_alpha_min': dirichlet_alpha_min,
+                'dirichlet_alpha_max': dirichlet_alpha_max,
+            }
+
+            population.append(Solution(self, **kw).generate(self, rng=rng, greedy=greedy))
 
         return population
 
@@ -235,7 +250,7 @@ class Network():
         dictionaries containing the following fields:
         - successors
         - vehicle_type
-        - port_type
+        - supply_type
         - depot
         '''
 
@@ -248,10 +263,10 @@ class Network():
             population.append(
                 Solution(
                     self,
-                    successors=deepcopy(solution.successors),
-                    vehicle_type=deepcopy(solution.vehicle_type),
-                    supply_type=deepcopy(solution.supply_type),
-                    depot=deepcopy(solution.depot),
+                    successors=deepcopy(solution['successors']),
+                    vehicle_type=deepcopy(solution['vehicle_type']),
+                    supply_type=deepcopy(solution['supply_type']),
+                    depot=deepcopy(solution['depot']),
                     )
                 )
 
@@ -270,8 +285,13 @@ class Network():
         population_size = kwargs.get('population_size', 100)
         crossover_probability = kwargs.get('crossover_probability', 0.5)
         mutation_probability = kwargs.get('mutation_probability', 0)
+        preserve_pareto = kwargs.get('preserve_pareto', True)
         survival_threshold = kwargs.get('survival_threshold', 0)
         retries = kwargs.get('retries', 0)
+
+        if population_size % 2 != 0:
+
+            population_size += 1
 
         # Settings
         store = kwargs.get('store', True)
@@ -282,21 +302,8 @@ class Network():
 
         # Applying operators to initial population
         population = self.evaluate_population(population)
-
-        if self.single_objective:
-
-            # No trade-off front to diversity-trim across - rank then truncate
-            # directly, reusing the same fast path cull_population dispatches to.
-            population = self.rank_population(population)
-            population = self.cull_population(population, population_size, rng = rng)
-
-        else:
-
-            candidates = [list(s.fitness.values()) for s in population]
-            order = crowding_distance_assignment(candidates)
-
-            population = [population[o] for o in order][:population_size]
-            population = self.rank_population(population)
+        population = self.rank_population(population)
+        population = self.cull_population(population, population_size, rng=rng)
 
         generations = {0: self.statistics(population)}
 
@@ -307,6 +314,10 @@ class Network():
         print('')
 
         seeds = rng.integers(0, 1000000000000, size = (max_iter))
+
+        first_front = []
+        first_front_additions = 0
+        first_front_subtractions = 0
 
         # Running NSGA
         for idx in _tqdm(range(max_iter), disable=disable_pb, **TQDM_KWARGS):
@@ -326,42 +337,106 @@ class Network():
 
             if mutation_probability > 0:
 
-                offspring = self.mutate_population(
-                    offspring, mutation_probability=mutation_probability, rng=rng
+                if preserve_pareto:
+
+                    preserved = [s for s in population if s.rank == 0]
+                    mutable = offspring + [s.empty_copy(self) for s in population]
+
+                else:
+
+                    preserved = []
+                    mutable = offspring + population
+
+                altered = self.mutate_population(
+                    mutable, mutation_probability=mutation_probability, rng=rng
                     )
 
-            offspring = self.evaluate_population(offspring)
-            next_population = population + offspring
+                _ = [s.update_rank(sys.maxsize) for s in altered]
+
+            else:
+
+                preserved =  population
+                altered = offspring
+
+            altered = self.evaluate_population(altered)
+            next_population = preserved + altered
+
+            if mutation_probability > 0:
+
+                next_population = self.cull_identical(next_population)
+
             next_population = self.rank_population(next_population)
-            population = self.cull_population(next_population, population_size)
+            population = self.cull_population(next_population, population_size, rng=rng)
+            # population = offspring
 
             if store:
                 if (idx + 1) % store_interval == 0:
 
                     generations[idx + 1] = self.statistics(population)
 
-            remaining_offspring = len([p for p in population if p.age == 0])
-
             if idx >= min_iter:
+                '''
+                terminates iteration if no new solutions enter the first front for a
+                number of iterations
+                '''
 
-                if remaining_offspring <= survival_threshold:
+                is_new_pareto = [(s.rank == 0 and s.prior_rank > 0) \
+                    for s in population]
+
+                new_pareto = sum(is_new_pareto)
+
+                if new_pareto <= survival_threshold:
 
                     retries_used += 1
+
+                else:
+
+                    retries_used = 0
 
                 if retries_used > retries:
 
                     break
 
         return population, generations
+    
+    def cull_identical(self, population):
+
+        identical_indices = []
+
+        fitness = [list(s.fitness.values()) + [s.penalty] for s in population]
+
+        index_map = defaultdict(list)
+        for idx, sublist in enumerate(fitness):
+            index_map[tuple(sublist)].append(idx)
+
+        duplicates = [v for v in index_map.values() if len(v) > 1]
+
+        for group in duplicates:
+
+            ages = [population[i].age for i in group]
+            age_order = list(np.argsort(ages))
+            identical_indices.extend([group[i] for i in age_order[:-1]])
+
+        identical_indices = set(identical_indices)
+
+        population = [s for i, s in enumerate(population) if not i in identical_indices]
+
+        return  population
 
     def evaluate_population(self, population, **kwargs):
+
+        evaluated_population = []
 
         for solution in population:
 
             solution.solve(self)
             solution.evaluate(self)
 
-        return population
+            if solution.feasible:
+
+                evaluated_population.append(solution)
+
+        return evaluated_population
 
     def rank_population(self, population, **kwargs):
 
@@ -379,9 +454,9 @@ class Network():
 
             for idx, solution in enumerate(solutions):
 
-                solution.rank = rank[idx] + min_rank
+                solution.update_rank(rank[idx] + min_rank)
 
-            min_rank = max(list(rank.values())) + 1
+            min_rank += max(list(rank.values())) + 1
 
         return population
 
@@ -461,7 +536,12 @@ class Network():
         indices = rng.choice(
             list(range(0, len(population))), size = len(population), replace = False
             )
+        # indices = np.argsort([s.rank for s in population])
         population = [population[i] for i in indices]
+
+        if len(population) % 2 != 0:
+
+            population = population[:-1]
 
         # Building offspring
         offspring = []
@@ -491,6 +571,6 @@ class Network():
 
         for solution in population:
 
-            solution.mutate(self, mutation_probability=mutation_probability)
+            solution.mutate(self, mutation_probability=mutation_probability, rng=rng)
 
         return population

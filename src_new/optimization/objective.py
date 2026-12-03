@@ -19,6 +19,37 @@ class Objective():
 
         return cost
 
+class N_Tours():
+    '''
+    An objective is used to evaluate a solution
+    '''
+
+    def __init__(self, **kwargs):
+
+        self.minimize = kwargs.get('minimize', True)
+
+    def evaluate_solution(self, network, solution):
+
+        cost = len(solution.tours)
+
+        return cost
+
+class NSD():
+    '''
+    An objective is used to evaluate a solution
+    '''
+
+    def __init__(self, **kwargs):
+
+        self.minimize = kwargs.get('minimize', True)
+
+    def evaluate_solution(self, network, solution):
+
+        cost = sum(t['nsd'] for t in solution.tours)
+
+        return cost
+
+
 class Total_Cost(Objective):
 
     def __init__(self, **kwargs):
@@ -203,7 +234,7 @@ class Capital_Cost(Objective):
                     initial_cost += vehicle.fixed_cost
                     depot_types.append(vehicle.type)
 
-                cash_flows = [initial_cost]
+                cash_flows = [initial_cost + vehicle.annual_cost]
 
                 for period in range(1, vehicle.service_periods):
 

@@ -172,6 +172,10 @@ def crowding_distance_generator(candidates):
 
 def n_highest_spread(candidates, n):
 
+    if n >= len(candidates):
+
+        return list(range(len(candidates)))
+
     ordered_indices = list(crowding_distance_generator(candidates))
 
     return ordered_indices[len(candidates) - n:]

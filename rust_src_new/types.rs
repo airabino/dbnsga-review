@@ -420,9 +420,6 @@ pub struct Solution {
     /// usize::MAX = unranked (infeasible or not yet ranked; Python's initial
     /// value is sys.maxsize).
     pub rank: usize,
-    /// Rank before the most recent update_rank() call (Python:
-    /// Solution.prior_rank). usize::MAX if previously unranked.
-    pub prior_rank: usize,
     /// Number of generations this solution has survived.
     pub age: usize,
 
@@ -454,7 +451,6 @@ impl Solution {
             penalty:       0.0,
             fitness:       vec![f64::MAX; n_objectives],
             rank:          usize::MAX,
-            prior_rank:    usize::MAX,
             age:           0,
             vehicles:      vec![Vec::new(); n_depots],
             ports:         vec![Vec::new(); n_depots],
@@ -478,11 +474,9 @@ impl Solution {
         copy
     }
 
-    /// Set rank and record the previous one in prior_rank. Mirrors Python's
-    /// Solution.update_rank(). Assigning `rank` directly leaves prior_rank
-    /// unchanged.
+    /// Set rank. Mirrors Python's Solution.update_rank(), without recording
+    /// prior_rank, which nothing reads.
     pub fn update_rank(&mut self, new_rank: usize) {
-        self.prior_rank = self.rank;
         self.rank = new_rank;
     }
 

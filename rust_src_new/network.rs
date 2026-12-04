@@ -12,14 +12,16 @@
 // =============================================================================
 
 use pyo3::prelude::*;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::types::*;
 use crate::solve;
 use crate::evaluate;
 use crate::nsga2;
+use crate::progress::ProgressWriter;
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
@@ -442,18 +444,27 @@ impl RustNetwork {
     pub fn n_supply_types(&self) -> usize   { self.data.n_supply_types }
     pub fn n_depots(&self) -> usize         { self.data.n_depots }
     pub fn n_objectives(&self) -> usize     { self.data.objectives.len() }
+    /// Number of active constraints (at most one of each kind).
+    pub fn n_constraints(&self) -> usize {
+        let constraints = &self.data.constraints;
+        usize::from(constraints.fleet_portion_active)
+            + usize::from(!constraints.port_limits.is_empty())
+            + usize::from(!constraints.lot_size_limits.is_empty())
+    }
     pub fn lamarckian(&self) -> bool        { self.data.lamarckian }
 
     pub fn status(&self) -> String {
         format!(
             "fleet_opt_core.RustNetwork: {} trips | {} locations | {} depots | \
-             {} vehicle types | {} supply types | {} objectives | lamarckian={}",
+             {} vehicle types | {} supply types | {} objectives | \
+             {} constraints | lamarckian={}",
             self.data.n_trips,
             self.data.n_locations,
             self.data.n_depots,
             self.data.n_vehicle_types,
             self.data.n_supply_types,
             self.data.objectives.len(),
+            self.n_constraints(),
             self.data.lamarckian,
         )
     }
@@ -691,18 +702,24 @@ impl RustNetwork {
     // mutation_probability    : float — per-gene mutation rate (0 disables mutation)
     // crossover_probability   : float — per-gene crossover rate
     // seed                    : int   — RNG seed (u64)
-    // survival_threshold      : int   — early-stop threshold on the number of
-    //                                   solutions newly in the first front
-    //                                   (rank 0) after a generation
-    // retries                 : int   — consecutive generations allowed at/below the threshold
+    // improvement_threshold   : float — early-stop threshold: the hypervolume of the
+    //                                   first front (rank 0) must exceed the best so
+    //                                   far by more than this fraction of it (default
+    //                                   0; 0.01 = 1%). With a single objective the
+    //                                   measure is the negated mean fitness instead.
+    // retries                 : int   — consecutive generations allowed without
+    //                                   that improvement
     // min_iter                : int   — generations before early stopping applies
     // store                   : bool  — record per-generation statistics
     // store_interval          : int   — record every n-th generation
     // disable_pb              : bool  — hide the progress bar
     // preserve_pareto         : bool  — keep the current first front (rank 0) and mutate
     //                                   copies of all existing solutions (default
-    //                                   True). False mutates them in place, which in
-    //                                   practice disables early stopping.
+    //                                   True). False mutates them in place.
+    // progress_path           : str, optional — file to record each generation in for
+    //                                   the progress tracker (see progress.rs), replacing
+    //                                   any existing file. rust_bridge.optimize() passes
+    //                                   this and shows the display.
     //
     // Returns
     // -------
@@ -727,13 +744,14 @@ impl RustNetwork {
         mutation_probability,
         crossover_probability,
         seed,
-        survival_threshold=0,
+        improvement_threshold=0.0,
         retries=0,
         min_iter=0,
         store=true,
         store_interval=1,
         disable_pb=false,
-        preserve_pareto=true
+        preserve_pareto=true,
+        progress_path=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn optimize(
@@ -745,13 +763,14 @@ impl RustNetwork {
         mutation_probability:    f64,
         crossover_probability:   f64,
         seed:                    u64,
-        survival_threshold:      usize,
+        improvement_threshold:   f64,
         retries:                 usize,
         min_iter:                usize,
         store:                   bool,
         store_interval:          usize,
         disable_pb:              bool,
         preserve_pareto:         bool,
+        progress_path:           Option<PathBuf>,
     ) -> PyResult<(Vec<HashMap<String, PyObject>>, HashMap<usize, HashMap<usize, HashMap<String, PyObject>>>)> {
         let data = &self.data;
 
@@ -772,6 +791,15 @@ impl RustNetwork {
         // an odd size is rounded up by one.
         let population_size = round_up_to_even(population_size);
 
+        let progress = match progress_path {
+            Some(path) => Some(ProgressWriter::create(&path).map_err(|error| {
+                PyOSError::new_err(format!(
+                    "Cannot create progress file {}: {}", path.display(), error
+                ))
+            })?),
+            None => None,
+        };
+
         // Release the GIL for the duration of the optimization so Jupyter's
         // internal Python threads (heartbeat, IOPub) can run while Rust works.
         let result = py.allow_threads(move || {
@@ -789,11 +817,12 @@ impl RustNetwork {
                     mutation_probability,
                     crossover_probability,
                     preserve_pareto,
-                    survival_threshold,
+                    improvement_threshold,
                     retries,
                     store,
                     store_interval,
                     disable_pb,
+                    progress,
                     &mut rng,
                 )
             })

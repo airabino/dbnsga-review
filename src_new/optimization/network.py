@@ -15,6 +15,7 @@ from copy import deepcopy
 from tqdm import tqdm
 from shutil import get_terminal_size
 from collections import defaultdict
+from pygmo import hypervolume
 
 from scipy.stats import qmc
 
@@ -26,6 +27,7 @@ from .sorting import dense_rank_single_objective
 from .sorting import truncate_by_rank
 
 from ..graph import cypher
+from ..progress import ProgressTracker
 
 TQDM_KWARGS = {
     'file': sys.stdout,
@@ -286,7 +288,7 @@ class Network():
         crossover_probability = kwargs.get('crossover_probability', 0.5)
         mutation_probability = kwargs.get('mutation_probability', 0)
         preserve_pareto = kwargs.get('preserve_pareto', True)
-        survival_threshold = kwargs.get('survival_threshold', 0)
+        improvement_threshold = kwargs.get('improvement_threshold', 0.)
         retries = kwargs.get('retries', 0)
 
         if population_size % 2 != 0:
@@ -297,8 +299,10 @@ class Network():
         store = kwargs.get('store', True)
         store_interval = kwargs.get('store_interval', 1)
 
-        # Arguments for ProgressBar
+        # Arguments for progress display
         disable_pb = kwargs.get('disable_pb', False)
+        notebook = kwargs.get('notebook', False)
+        progress_path = kwargs.get('progress_path', None)
 
         # Applying operators to initial population
         population = self.evaluate_population(population)
@@ -315,12 +319,21 @@ class Network():
 
         seeds = rng.integers(0, 1000000000000, size = (max_iter))
 
-        first_front = []
-        first_front_additions = 0
-        first_front_subtractions = 0
+        points = np.array(
+            [[s.fitness[k] for k in self.objectives.keys()] for s in population]
+        )
+        reference_point = points.max(axis=0)
+
+        best_hypervolume = self.compute_hypervolume(population, reference_point)
 
         # Running NSGA
-        for idx in _tqdm(range(max_iter), disable=disable_pb, **TQDM_KWARGS):
+        tracker = ProgressTracker(
+            max_iter, min_iter=min_iter, retries=retries,
+            single_objective=self.single_objective, path=progress_path,
+            notebook=notebook, disable=disable_pb,
+            )
+
+        for idx in tracker.track(range(max_iter), best_hypervolume):
 
             t0 = time.time()
 
@@ -369,6 +382,8 @@ class Network():
             population = self.cull_population(next_population, population_size, rng=rng)
             # population = offspring
 
+            current_hypervolume = self.compute_hypervolume(population, reference_point)
+
             if store:
                 if (idx + 1) % store_interval == 0:
 
@@ -376,16 +391,17 @@ class Network():
 
             if idx >= min_iter:
                 '''
-                terminates iteration if no new solutions enter the first front for a
+                terminates iteration if hypervolume of first front does not improve for a
                 number of iterations
                 '''
 
-                is_new_pareto = [(s.rank == 0 and s.prior_rank > 0) \
-                    for s in population]
+                retry = (
+                    best_hypervolume + improvement_threshold * abs(best_hypervolume) >=
+                    current_hypervolume
+                    )
+                best_hypervolume = max([current_hypervolume, best_hypervolume])
 
-                new_pareto = sum(is_new_pareto)
-
-                if new_pareto <= survival_threshold:
+                if retry:
 
                     retries_used += 1
 
@@ -393,9 +409,15 @@ class Network():
 
                     retries_used = 0
 
-                if retries_used > retries:
+                tracker.converged = retries_used > retries
 
-                    break
+            tracker.update(
+                idx + 1, current_hypervolume, best_hypervolume, retries_used
+                )
+
+            if tracker.converged:
+
+                break
 
         return population, generations
     
@@ -525,7 +547,7 @@ class Network():
 
         return next_generation
 
-    def cross_population(self, population, crossover_probability=0.5, rng=None, **kwargs):
+    def cross_population(self, population, crossover_probability=0.5, rng=None):
 
         # Seeded random number generation
         if rng is None:
@@ -574,3 +596,33 @@ class Network():
             solution.mutate(self, mutation_probability=mutation_probability, rng=rng)
 
         return population
+
+    def compute_hypervolume(self, population, reference_point):
+
+        if len(population) <= 1:
+
+            return -sys.maxsize
+
+        if self.single_objective:
+
+            candidates = [list(s.fitness.values()) for s in population]
+            values = np.array([c[0] for c in candidates])
+
+            hv = -values.mean()
+
+        else:
+
+            points = np.array(
+                [[s.fitness[k] for k in self.objectives.keys()] \
+                for s in population if s.rank == 0]
+            )
+
+            points = points[(points < reference_point).all(axis=1)]
+
+            if len(points) == 0:
+
+                return 0
+
+            hv = hypervolume(points=points).compute(reference_point)
+
+        return hv

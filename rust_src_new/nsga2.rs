@@ -9,20 +9,19 @@
 //
 // Mirrors src_new/optimization/network.py: cold_start / optimize /
 // cull_identical / evaluate_population / rank_population / cull_population /
-// cross_population / mutate_population.
+// cross_population / mutate_population / compute_hypervolume.
 // =============================================================================
 
 use rand::Rng;
 use rand::seq::SliceRandom;
 use rayon::prelude::*;
-use indicatif::ProgressBar;
 use std::collections::HashMap;
-use std::convert::TryFrom;
 
 use crate::types::*;
 use crate::ga;
 use crate::solve;
 use crate::evaluate;
+use crate::progress::{tqdm_bar, ProgressWriter};
 
 // ---------------------------------------------------------------------------
 // fast_non_dominated_sort
@@ -151,9 +150,7 @@ pub fn crowding_distance_order(fitness: &[Vec<f64>]) -> Vec<usize> {
 // ---------------------------------------------------------------------------
 // rank_population
 //
-// Assigns a rank to every solution through Solution::update_rank(),
-// which also records prior_rank. Each solution is updated exactly once per
-// call. Mirrors Python's Network.rank_population():
+// Assigns a rank to every solution. Mirrors Python's Network.rank_population():
 //   - Solutions are grouped by penalty, lowest penalty first (infinite last).
 //   - Each group is ranked with NSGA-II dominance (or the dense single-
 //     objective rank), offset so that every rank in a group is strictly
@@ -361,6 +358,160 @@ fn solve_and_evaluate_population(data: &NetworkData, population: &mut Vec<Soluti
 }
 
 // ---------------------------------------------------------------------------
+// hypervolume
+//
+// Exact hypervolume (minimisation) dominated by `points` and bounded by
+// `reference`, for any number of objectives. Stands in for pygmo's
+// hypervolume(points).compute(reference), which picks between 2D, 3D and
+// N-dimensional algorithms:
+//   - 2 objectives: sweep, O(n log n).
+//   - 3 or more: points are taken worst-first in the last objective, so the
+//     volume each adds to the points after it is a slab whose cross-section
+//     has one objective fewer (the recursion of the WFG algorithm). Three
+//     objectives cost O(n^2 log n); the cost grows quickly from there.
+// No point may exceed `reference`. Points are sorted on all objectives first,
+// so rounding, and hence the result, does not depend on their order.
+// ---------------------------------------------------------------------------
+
+pub fn hypervolume(mut points: Vec<Vec<f64>>, reference: &[f64]) -> f64 {
+    let m = reference.len();
+    if points.is_empty() || m == 0 {
+        return 0.0;
+    }
+
+    // Ascending on the last objective, ties broken by the ones before it
+    points.sort_by(|a, b| {
+        a.iter().rev()
+            .zip(b.iter().rev())
+            .map(|(x, y)| x.total_cmp(y))
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    if m == 1 {
+        return reference[0] - points[0][0];
+    }
+
+    if m == 2 {
+        let mut area  = 0.0;
+        let mut bound = reference[0];
+        for p in &points {
+            if p[0] < bound {
+                area += (bound - p[0]) * (reference[1] - p[1]);
+                bound = p[0];
+            }
+        }
+        return area;
+    }
+
+    let last = m - 1;
+    let sub_reference = &reference[..last];
+    let mut volume = 0.0;
+
+    // Worst last objective first: every point in points[..i] is at least as
+    // good as points[i] in it
+    for i in (0..points.len()).rev() {
+        let p = &points[i];
+        let height = reference[last] - p[last];
+        if height <= 0.0 {
+            continue;
+        }
+
+        // The remaining points, limited to the region dominated by p
+        let mut limited: Vec<Vec<f64>> = points[..i].iter()
+            .map(|q| p[..last].iter().zip(q).map(|(a, b)| a.max(*b)).collect())
+            .collect();
+
+        // The 2D sweep skips dominated points itself
+        if last > 2 {
+            limited = non_dominated_points(limited);
+        }
+
+        let section: f64 = p[..last].iter()
+            .zip(sub_reference)
+            .map(|(x, r)| r - x)
+            .product();
+
+        volume += height * (section - hypervolume(limited, sub_reference));
+    }
+
+    volume
+}
+
+/// Drop points that another point dominates or equals (one of each set of
+/// equal points is kept).
+fn non_dominated_points(points: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let covers = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| x <= y);
+
+    let mut kept: Vec<Vec<f64>> = Vec::new();
+    for point in points {
+        if kept.iter().any(|k| covers(k, &point)) {
+            continue;
+        }
+        kept.retain(|k| !covers(&point, k));
+        kept.push(point);
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// population_reference_point
+//
+// Worst value of each objective over the whole population. Mirrors the
+// reference_point set once, from the initial population, in Python's
+// Network.optimize(). Empty if the population is.
+// ---------------------------------------------------------------------------
+
+fn population_reference_point(population: &[Solution]) -> Vec<f64> {
+    let mut reference: Vec<f64> = Vec::new();
+    for sol in population {
+        if reference.is_empty() {
+            reference.clone_from(&sol.fitness);
+        } else {
+            for (r, &value) in reference.iter_mut().zip(&sol.fitness) {
+                *r = r.max(value);
+            }
+        }
+    }
+    reference
+}
+
+// ---------------------------------------------------------------------------
+// compute_hypervolume
+//
+// Progress measure for early termination, higher is better. Mirrors Python's
+// Network.compute_hypervolume():
+//   - Population of 0 or 1: -(i64::MAX), as Python's -sys.maxsize (finite, so valid JSON).
+//   - Single objective: negated mean fitness of the population.
+//   - Otherwise: hypervolume of the first front (rank 0) relative to
+//     `reference`. Points that are not strictly better than it in every
+//     objective add no volume and are ignored; 0 if none are left.
+// ---------------------------------------------------------------------------
+
+pub fn compute_hypervolume(
+    population:       &[Solution],
+    reference:        &[f64],
+    single_objective: bool,
+) -> f64 {
+    if population.len() <= 1 {
+        return -(i64::MAX as f64);
+    }
+
+    if single_objective {
+        let total: f64 = population.iter().map(|s| s.fitness[0]).sum();
+        return -total / population.len() as f64;
+    }
+
+    let points: Vec<Vec<f64>> = population.iter()
+        .filter(|s| s.rank == 0)
+        .filter(|s| s.fitness.iter().zip(reference).all(|(x, r)| x < r))
+        .map(|s| s.fitness.clone())
+        .collect();
+
+    hypervolume(points, reference)
+}
+
+// ---------------------------------------------------------------------------
 // cold_start
 //
 // Randomly generate an initial population. Mirrors Python's
@@ -382,11 +533,7 @@ pub fn cold_start<R: Rng>(
     disable_pb:          bool,
     rng:                 &mut R,
 ) -> Vec<Solution> {
-    let bar = if disable_pb {
-        ProgressBar::hidden()
-    } else {
-        ProgressBar::new(u64::try_from(population_size).unwrap_or(u64::MAX))
-    };
+    let bar = tqdm_bar(population_size, disable_pb);
 
     let population = (0..population_size)
         .map(|_| {
@@ -454,12 +601,14 @@ pub struct OptimizeResult {
 /// When `mutation_probability` > 0, each generation mutates the offspring and
 /// the existing solutions. With `preserve_pareto`, existing rank-0 solutions
 /// are also carried over unmutated, and the mutated ones are empty copies.
-/// Without it, existing solutions are mutated in place, so the whole first
-/// front counts as new every generation. When `mutation_probability` is 0,
+/// Without it, existing solutions are mutated in place, so nothing is carried
+/// over unmutated. When `mutation_probability` is 0,
 /// the whole population is carried over.
 ///
-/// The run stops early when too few solutions newly enter the first front
-/// (see `survival_threshold` / `retries` in the loop).
+/// The run stops early when the hypervolume of the first front stops
+/// improving (see `improvement_threshold` / `retries` in the loop).
+///
+/// `progress` optionally records each generation for the progress tracker.
 #[allow(clippy::too_many_arguments)]
 pub fn optimize<R: Rng>(
     data:                    &NetworkData,
@@ -470,16 +619,21 @@ pub fn optimize<R: Rng>(
     mutation_probability:    f64,
     crossover_probability:   f64,
     preserve_pareto:         bool,
-    survival_threshold:      usize,
+    improvement_threshold:   f64,
     retries:                 usize,
     store:                   bool,
     store_interval:          usize,
     disable_pb:              bool,
+    mut progress:            Option<ProgressWriter>,
     rng:                     &mut R,
 ) -> OptimizeResult {
 
     let single_objective = data.objectives.len() == 1;
     let store_interval   = store_interval.max(1);
+
+    if let Some(writer) = progress.as_mut() {
+        writer.start(max_iter, min_iter, retries, single_objective);
+    }
 
     // ---- initial population ------------------------------------------------
     let mut population = population;
@@ -496,13 +650,18 @@ pub fn optimize<R: Rng>(
     }
 
     // ---- generation loop ---------------------------------------------------
-    let mut retries_used    = 0usize;
+    let mut retries_used      = 0usize;
+    // Fixed for the whole run, so hypervolumes of different generations compare
+    let reference_point      = population_reference_point(&population);
+    let mut best_hypervolume =
+        compute_hypervolume(&population, &reference_point, single_objective);
 
-    let bar = if disable_pb {
-        ProgressBar::hidden()
-    } else {
-        ProgressBar::new(u64::try_from(max_iter).unwrap_or(u64::MAX))
-    };
+    if let Some(writer) = progress.as_mut() {
+        writer.iteration(0, best_hypervolume, best_hypervolume, 0);
+    }
+    let mut converged = false;
+
+    let bar = tqdm_bar(max_iter, disable_pb);
 
     for idx in 0..max_iter {
 
@@ -545,8 +704,7 @@ pub fn optimize<R: Rng>(
 
             for sol in altered.iter_mut() {
                 ga::mutate(data, sol, mutation_probability, rng);
-                // Mutated solutions lose their rank, so any that rank 0 below
-                // count as new to the first front.
+                // Mutated solutions lose their rank until ranked again below.
                 sol.update_rank(usize::MAX);
             }
         } else {
@@ -568,34 +726,49 @@ pub fn optimize<R: Rng>(
         rank_population(&mut pool, single_objective);
         population = cull_population(pool, population_size, single_objective, rng);
 
+        let current_hypervolume =
+            compute_hypervolume(&population, &reference_point, single_objective);
+
         // Mirrors Python: if store and (idx + 1) % store_interval == 0
         if store && (idx + 1) % store_interval == 0 {
             generation_stats.push(GenerationStats::capture(idx + 1, &population));
         }
 
-        // Mirror Python's survival_threshold / retries early-termination logic:
-        //   count solutions that are new to the first front (rank 0 now, but
-        //   not at the previous ranking); once idx >= min_iter, if that count
-        //   ≤ survival_threshold, increment retries_used, otherwise reset it to
-        //   0; if retries_used > retries, stop early.
+        // Mirrors Python's early termination: once idx >= min_iter, if the
+        // hypervolume of the first front (see compute_hypervolume; mean fitness
+        // for a single objective) does not exceed the best so far
+        // (starting with that of the initial population) by more than
+        // a fraction improvement_threshold of it, increment retries_used,
+        // otherwise reset it to 0; if retries_used > retries, stop early.
         if idx >= min_iter {
-            let new_pareto = population.iter()
-                .filter(|s| s.rank == 0 && s.prior_rank > 0)
-                .count();
+            // abs(): the single-objective measure is usually negative
+            let retry = best_hypervolume + improvement_threshold * best_hypervolume.abs()
+                >= current_hypervolume;
+            best_hypervolume = best_hypervolume.max(current_hypervolume);
 
-            if new_pareto <= survival_threshold {
+            if retry {
                 retries_used += 1;
             } else {
                 retries_used = 0;
             }
 
-            if retries_used > retries {
-                break;
-            }
+            converged = retries_used > retries;
+        }
+
+        if let Some(writer) = progress.as_mut() {
+            writer.iteration(idx + 1, current_hypervolume, best_hypervolume, retries_used);
+        }
+
+        if converged {
+            break;
         }
     }
 
     bar.finish();
+
+    if let Some(writer) = progress.as_mut() {
+        writer.end(if converged { "converged" } else { "max_iter" });
+    }
 
     OptimizeResult {
         population,

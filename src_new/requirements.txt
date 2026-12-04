@@ -3,4 +3,7 @@ more_itertools==11.1.0
 networkx==3.6.1
 numpy==2.5.1
 pandas==3.0.3
+plotext>=5.3
+rich>=13.0
 scipy==1.18.0
+tqdm>=4.66

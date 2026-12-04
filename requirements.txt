@@ -7,3 +7,4 @@ maturin
 more_itertools
 osmnx
 tqdm
+pygmo

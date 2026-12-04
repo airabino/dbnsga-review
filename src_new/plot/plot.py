@@ -5,15 +5,12 @@ import matplotlib
 import numpy as np
 import matplotlib.pyplot as plt
 
-from operator import sub
-from matplotlib.colors import LinearSegmentedColormap
-from matplotlib.collections import LineCollection, PatchCollection
-from matplotlib.patches import Circle, Polygon, Wedge
-
-from scipy.spatial import ConvexHull
-from scipy.interpolate import interp1d
 from itertools import cycle
-# from shapely import Polygon
+
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.collections import PolyCollection
+from matplotlib.transforms import Affine2DBase
+
 
 default_colors = matplotlib.rcParamsDefault['axes.prop_cycle'].by_key()['color'].copy()
 
@@ -127,497 +124,130 @@ class Colormap():
 
         return self.cmap(values_norm)
 
-def plot_edges(graph, ax, **kwargs):
-    # print('s')
-
-    _node = graph._node
-    _adj = graph._adj
-
-    cmap = kwargs.get('cmap', Colormap('viridis'))
-    field = kwargs.get('field', None)
-    scale = kwargs.get('scale', None)
-    selection = kwargs.get('selection', None)
-    colorbar = kwargs.get('colorbar', None)
-    kw = kwargs.get('plot', {})
-
-    if selection is None:
-
-        selection = [(s, t) for s, adj in graph._adj.items() for t in adj.keys()]
-
-    lines = []
-    values = []
-    widths = []
-
-    for edge in selection:
-
-        source, target = edge
-
-        lines.append(np.array([
-            [_node[source]['x'], _node[source]['y']],
-            [_node[target]['x'], _node[target]['y']]
-            ]))
-
-        values.append(_adj[source][target].get(field, np.nan))
-        widths.append(_adj[source][target].get(scale, None))
-
-    lines = np.array(lines)
-    values = np.array(values)
-    widths = np.array(widths)
-
-    indices = np.argsort(values)
-
-    values = values[indices]
-    lines = lines[indices]
-    widths = widths[indices]
-
-    # print(widths)
-
-    if field is not None:
-
-        kw['color'] = cmap(values)
-
-    if scale is not None:
-    
-        kw['lw'] = widths
-
-    edges_plot = LineCollection(lines, **kw)
-
-    ax.add_collection(edges_plot)
-
-    if colorbar is not None:
-
-        plot_colorbar(cmap, ax, **colorbar)
-
-    return edges_plot
-
-def plot_nodes(graph, ax, **kwargs):
-
-    cmap = kwargs.get('cmap', Colormap('viridis'))
-    field = kwargs.get('field', None)
-    scale = kwargs.get('scale', None)
-    selection = kwargs.get('selection', None)
-    colorbar = kwargs.get('colorbar', None)
-    kw = kwargs.get('plot', {})
-
-    if selection == []:
-
-        return None
-
-    if selection is None:
-
-        selection = [s for s in graph.nodes]
-
-    nodes = [graph._node[s] for s in selection]
-
-    coords = np.array([[node['x'], node['y']] for node in nodes])
-
-    sizes = np.array([v.get(scale, None) for v in nodes])
-
-    colors = np.array([v.get(field, np.nan) for v in nodes])
-    
-    try:
-
-        indices = np.argsort(colors)
-
-    except TypeError as e:
-
-        indices = list(range(len(colors)))
-
-    colors = colors[indices]
-    coords = coords[indices]
-    sizes = sizes[indices]
-
-
-    if field is not None:
-
-        kw['c'] = cmap(colors)
-
-    if scale is not None:
-
-        kw['s'] = sizes
-
-    # print(kw)
-
-    nodes_plot = ax.scatter(
-        coords[:, 0], coords[:, 1], **kw
-        )
-
-    if colorbar is not None:
-
-        # plot_colorbar(nodes_plot, ax, **colorbar)
-        plt.colorbar(nodes_plot, ax = ax, **colorbar)
-    
-    return nodes_plot
-
-def plot_patches(graph, ax, **kwargs):
-
-    cmap = kwargs.get('cmap', Colormap('viridis'))
-    field = kwargs.get('field', None)
-    patch = kwargs.get('patch', 'patch')
-    selection = kwargs.get('selection', None)
-    colorbar = kwargs.get('colorbar', None)
-    kw = kwargs.get('plot', {})
-
-    if selection == []:
-
-        return None
-
-    if selection is None:
-
-        selection = [s for s in graph.nodes]
-
-    nodes = [graph._node[s] for s in selection]
-
-    values = np.array([v.get(field, np.nan) for v in nodes])
-
-    if field is not None:
-
-        kw['facecolors'] = cmap(values)
-
-    patches = [graph._node[s][patch] for s in selection]
-
-    nodes_plot = matplotlib.collections.PatchCollection(patches, **kw)
-    ax.add_collection(nodes_plot)
-
-    if colorbar is not None:
-
-        plt.colorbar(nodes_plot, ax = ax, **colorbar)
-    
-    return nodes_plot
-
-def qhull(x, y, **kwargs):
-
-    q = kwargs.get('q', 21)
-    r = kwargs.get('r', 1)
-    kw = kwargs.get('patch', {})
-
-    if not hasattr(r, '__iter__'):
-
-        r = np.ones_like(x) * r
-
-    n = len(x)
-
-    theta = np.linspace(0, 2 * np.pi, q)
-
-    x_out = np.zeros(n * q)
-    y_out = np.zeros(n * q)
-
-    #Generating the circular geometries
-    for idx in range(n):
-        x_out[q * idx:q * (idx + 1)] = x[idx] + np.cos(theta) * r[idx]
-        y_out[q * idx:q * (idx + 1)] = y[idx] + np.sin(theta) * r[idx]
-
-    hull = ConvexHull(np.vstack((x_out, y_out)).T)
-
-    polygon = Polygon(hull._points[hull.vertices], **kw)
-
-    return polygon
-
-def plot_labels(graph, ax, **kwargs):
-
-    field = kwargs.get('field', None)
-    selection = kwargs.get('selection', None)
-    kw = kwargs.get('plot', {})
-
-    if selection == []:
-
-        return None
-
-    if selection is None:
-
-        selection = [s for s in graph.nodes]
-
-    nodes = [graph._node[s] for s in selection]
-
-    x = np.array([node['x'] for node in nodes])
-    y = np.array([node['y'] for node in nodes])
-
-    # print(x)
-
-    values = np.array([v.get(field, '') for v in nodes])
-
-    indices = np.argsort(values)
-
-    # values = values[indices]
-    # x = x[indices]
-    # y = y[indices]
-
-    # print(y)
-
-    for idx in indices:
-        _ = ax.text(
-            x[idx], y[idx], values[idx], **kw
-            )
-
-    return None
-
-def plot_colorbar(cmap, ax, **kwargs):
-
-    sm = matplotlib.cm.ScalarMappable(cmap = cmap.cmap, norm = cmap.norm)    
-    sm.set_array([])
-
-    colorbar = plt.colorbar(sm, ax = ax, **kwargs)
-
-    return colorbar
-
-def plot_graph(graph, ax, **kwargs):
-
-    edges = kwargs.get('edges', None)
-    nodes = kwargs.get('nodes', None)
-
-    if edges is not None:
-
-        edges_plot = plot_edges(graph, ax, **edges)
-
-    else:
-
-        edges_plot = None
-
-    if nodes is not None:
-       
-        nodes_plot = plot_nodes(graph, ax, **nodes)
-
-    else:
-
-        nodes_plot = None
-
-
-    return nodes_plot, edges_plot
-
-class Norm():
-
-    def __init__(self, x, **kwargs):
-
-        self.x = x
-
-        # Original limits
-        self.x_min = min(x)
-        self.x_max = max(x)
-
-        # Normalized Data
-        self.x_norm = (x - self.x_min) / (self.x_max - self.x_min)
-        self.x_norm -= np.mean(self.x_norm)
-
-        self.x_norm_min = min(self.x_norm)
-        self.x_norm_max = max(self.x_norm)
-
-        self.scale = interp1d(
-            [self.x_min, self.x_max], [self.x_norm_min, self.x_norm_max],
-            fill_value = 'extrapolate'
-            )
-
-        self.rescale = interp1d(
-            [self.x_norm_min, self.x_norm_max], [self.x_min, self.x_max],
-            fill_value = 'extrapolate'
-            )
-
-    def scale1(self, y, buffer = 0):
-
-        y_norm = (y - self.x_min) / (self.x_max - self.x_min)
-        y_norm -= np.mean(self.x_norm)
-
-        buffer = 1 + buffer
-
-        y_scaled = np.interp(
-            y, [self.x_min, self.x_max], [self.x_norm_min, self.x_norm_max]
-            )
-
-        return y_scaled
-
-    def rescale1(self, y):
-
-        y_scaled = np.interp(
-            y, [self.x_norm_min, self.x_norm_max], [self.x_min, self.x_max]
-            )
-
-        return y_scaled
-
-def plot_scatter_wedge(ax, x, y, p, s, **kwargs):
-
-    patch_kw = kwargs.get('patch', {})
-
-    pad = kwargs.get('pad', 0.05)
-
-    # Initializing patch lists
-    patches = []
-
-    # Setting the scale
-    x_norm = Norm(x)
-    y_norm = Norm(y)
-    x_normalized = x_norm.scale(x)
-    y_normalized = y_norm.scale(y)
-
-
-    n = len(x)
-
-    xmin = 0
-    xmax = 0
-    ymin = 0
-    ymax = 0
-
-    for idx in range(n):
-
-        portions = np.array(p[idx]) / sum(p[idx])
-
-        thetas = 2 * np.pi * portions
-
-        t0 = 0
-
-        for jdx, theta in enumerate(thetas):
-
-            xx = np.concatenate(
-                (
-                    [x_normalized[idx]],
-                    x_normalized[idx] + np.cos(np.linspace(t0, t0 + theta, 100)) * s[idx],
-                    [x_normalized[idx]],
-                    )
-                )
-
-            yy = np.concatenate(
-                (
-                    [y_normalized[idx]],
-                    y_normalized[idx] + np.sin(np.linspace(t0, t0 + theta, 100)) * s[idx],
-                    [y_normalized[idx]],
-                    )
-                )
-
-            xmin = min(xx) if min(xx) < xmin else xmin
-            xmax = max(xx) if max(xx) > xmax else xmax
-            ymin = min(yy) if min(yy) < ymin else ymin
-            ymax = max(yy) if max(yy) > ymax else ymax
-
-            xx = x_norm.rescale(xx)
-            yy = y_norm.rescale(yy)
-
-            xy = np.vstack((xx, yy)).T
-
-            patch = Polygon(xy, fc = colors[jdx], ec = 'k', **patch_kw)
-            patches[jdx].append(patch)
-
-            t0 += theta
-
-    for idx, p in enumerate(patches):
-
-        collection = matplotlib.collections.PatchCollection(p, match_original = True)
-        ax.add_collection(collection)
-
-    ax.set(
-        xlim = (
-            x_norm.rescale(xmin) - pad * x_norm.rescale(xmax - xmin),
-            x_norm.rescale(xmax) + pad * x_norm.rescale(xmax - xmin),
-            ),
-        ylim = (
-            y_norm.rescale(ymin) - pad * y_norm.rescale(ymax - ymin),
-            y_norm.rescale(ymax) + pad * y_norm.rescale(ymax - ymin),
-            ),
-        )
-
-def get_aspect(ax):
-    # Total figure size
-    figW, figH = ax.get_figure().get_size_inches()
-    # Axis size on figure
-    _, _, w, h = ax.get_position().bounds
-    # Ratio of display units
-    disp_ratio = (figH * h) / (figW * w)
-    # Ratio of data units
-    # Negative over negative because of the order of subtraction
-    data_ratio = sub(*ax.get_ylim()) / sub(*ax.get_xlim())
-
-    return disp_ratio / data_ratio
-
-def plot_scatter_pie(ax, x, y, p, s, **kwargs):
-
-    aspect_ratio = get_aspect(ax)
-
-    patch_kw = kwargs.get('patch', {})
+class AxesHeightScale(Affine2DBase):
+    '''
+    Scales by the height of the axes in display units, so 1 is the axes height
+    in both directions. Kept up to date when the figure or axes change size.
+    '''
+    def __init__(self, ax):
+
+        super().__init__()
+        self._bbox = ax.bbox
+        self.set_children(self._bbox)
+        self._mtx = None
+
+    def get_matrix(self):
+
+        if self._invalid or self._mtx is None:
+
+            h = self._bbox.height
+            self._mtx = np.array([[h, 0., 0.], [0., h, 0.], [0., 0., 1.]])
+            self._inverted = None
+            self._invalid = 0
+
+        return self._mtx
+
+def _wedge(t0, t1, radius, resolution):
+    '''
+    Wedge vertices around (0, 0), angles in radians
+    '''
+    n = max(int(np.ceil(resolution * (t1 - t0) / (2 * np.pi))), 2)
+    t = np.linspace(t0, t1, n)
+    arc = radius * np.column_stack((np.cos(t), np.sin(t)))
+
+    # A whole pie is a circle, a center point would draw a radial edge
+    if t1 - t0 >= 2 * np.pi - 1e-9:
+
+        return arc
+
+    return np.vstack(([0., 0.], arc))
+
+def scatter_pie(ax, x, y, p, s, **kwargs):
+    '''
+    Scatter plot with a pie chart at each point.
+
+    Pies are placed at (x, y) in data coordinates and drawn in display
+    coordinates, as scatter markers are, so they stay circular for any limits,
+    scales, or aspect ratio. Radius s is a fraction of the axes height, so pies
+    grow and shrink with the axes but not with zooming.
+
+    Parameters
+    ----------
+    ax : matplotlib Axes
+    x, y : array-like (n,)
+        Pie centers in data coordinates
+    p : array-like (n, k)
+        Pie data, each row is normalized to sum to one
+    s : array-like (n,)
+        Pie radii as fractions of the axes height
+    colors : list
+        Slice colors, cycled over the k slices
+    labels : list
+        Slice labels for the legend, cycled over the k slices
+    patch : dict
+        Keyword arguments for the PolyCollection (edgecolor, linewidth, ...)
+    resolution : int
+        Vertices for a whole circle
+
+    Returns
+    -------
+    PolyCollection of all slices
+    '''
     colors = kwargs.get('colors', default_colors)
     labels = kwargs.get('labels', [None])
+    patch_kw = kwargs.get('patch', {})
+    resolution = kwargs.get('resolution', 100)
 
-    pad = kwargs.get('pad', 0.05)
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    s = np.asarray(s, dtype=float)
+    p = [np.asarray(row, dtype=float) for row in p]
 
-    # Initializing patch lists
-    patches = [[] for _ in  range(len(p[0]))]
+    colors = [color for color, _ in zip(cycle(colors), range(max(map(len, p))))]
+    labels = [label for label, _ in zip(cycle(labels), colors)]
 
-    # Setting the scale
-    x_norm = Norm(x)
-    y_norm = Norm(y)
-    x_normalized = x_norm.scale(x)
-    y_normalized = y_norm.scale(y)
+    vertices = []
+    offsets = []
+    facecolors = []
 
+    # Pies are drawn whole, one after another, so where pies overlap one is on
+    # top of the other as with scatter markers
+    for idx, row in enumerate(p):
 
-    n = len(x)
+        total = row.sum()
 
-    xmin = 0
-    xmax = 0
-    ymin = 0
-    ymax = 0
+        if total <= 0:
 
-    for idx in range(n):
+            continue
 
-        portions = np.array(p[idx]) / sum(p[idx])
+        bounds = 2 * np.pi * np.cumsum(np.concatenate(([0.], row))) / total
 
-        thetas = 2 * np.pi * portions
+        for jdx, value in enumerate(row):
 
-        t0 = 0
+            if value > 0:
 
-        color_cycle = cycle(colors)
-        label_cycle = cycle(labels)
+                vertices.append(_wedge(bounds[jdx], bounds[jdx + 1], s[idx], resolution))
+                offsets.append((x[idx], y[idx]))
+                facecolors.append(colors[jdx])
 
-        for jdx, theta in enumerate(thetas):
-
-            xx = np.concatenate(
-                (
-                    [x_normalized[idx]],
-                    x_normalized[idx] + np.cos(np.linspace(t0, t0 + theta, 100)) *
-                    s[idx] * aspect_ratio,
-                    [x_normalized[idx]],
-                    )
-                )
-
-            yy = np.concatenate(
-                (
-                    [y_normalized[idx]],
-                    y_normalized[idx] + np.sin(np.linspace(t0, t0 + theta, 100)) * s[idx],
-                    [y_normalized[idx]],
-                    )
-                )
-
-            xmin = min(xx) if min(xx) < xmin else xmin
-            xmax = max(xx) if max(xx) > xmax else xmax
-            ymin = min(yy) if min(yy) < ymin else ymin
-            ymax = max(yy) if max(yy) > ymax else ymax
-
-            xx = x_norm.rescale(xx)
-            yy = y_norm.rescale(yy)
-
-            xy = np.vstack((xx, yy)).T
-
-            kw = {
-                **patch_kw,
-                'fc': next(color_cycle),
-                'label': next(label_cycle) if idx == 0 else None,
-                # 'zorder': idx,
-            }
-
-            patch = Polygon(xy, **kw)
-
-            ax.add_patch(patch)
-            # patches[jdx].append(patch)
-
-            t0 += theta
-
-    # for idx, p in enumerate(patches):
-
-    #     collection = matplotlib.collections.PatchCollection(p, match_original = True)
-    #     ax.add_collection(collection)
-
-    ax.set(
-        xlim = (
-            x_norm.rescale(xmin) - pad * x_norm.rescale(xmax - xmin),
-            x_norm.rescale(xmax) + pad * x_norm.rescale(xmax - xmin),
-            ),
-        ylim = (
-            y_norm.rescale(ymin) - pad * y_norm.rescale(ymax - ymin),
-            y_norm.rescale(ymax) + pad * y_norm.rescale(ymax - ymin),
-            ),
+    collection = PolyCollection(
+        vertices, offsets=offsets, offset_transform=ax.transData,
+        transform=AxesHeightScale(ax), **{**patch_kw, 'facecolors': facecolors},
         )
+
+    ax.add_collection(collection)
+
+    # Legend entries, empty collections that are not drawn
+    for color, label in zip(colors, labels):
+
+        if label is not None:
+
+            ax.add_collection(
+                PolyCollection([], **{**patch_kw, 'facecolor': color, 'label': label}),
+                autolim=False,
+                )
+
+    # Limits are fit to the centers, pies near the edge may extend past them
+    ax.autoscale_view()
+
+    return collection

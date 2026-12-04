@@ -13,7 +13,7 @@ classes) and the Rust interface.
 
 Usage:
     from src_new.rust_bridge import (
-        build_rust_network, hot_start, rust_pop_to_python_format,
+        build_rust_network, hot_start, optimize, rust_pop_to_python_format,
         )
     rust_net, index_maps = build_rust_network(network)
     print(rust_net.status())
@@ -28,10 +28,11 @@ Usage:
     # e.g. the output of rust_pop_to_python_format():
     # initial = hot_start(rust_net, pop_dict, index_maps)
 
-    population, generations = rust_net.optimize(
-        initial, max_iter=300, population_size=150,
+    population, generations = optimize(
+        rust_net, initial, max_iter=300, population_size=150,
         mutation_probability=0.01, crossover_probability=0.5, seed=0,
         preserve_pareto=True, # default; False keeps no unmutated first front
+        notebook=False, # default; True shows progress in the notebook cell
         )
     pop_dict = rust_pop_to_python_format(population, index_maps)
 """
@@ -40,6 +41,7 @@ import numpy as np
 import fleet_opt_core
 
 from .optimization import Solution
+from .progress import progress_session
 
 # ---------------------------------------------------------------------------
 # Objective class name → Rust ObjectiveKind string
@@ -441,6 +443,38 @@ def hot_start(rust_net, data, index_maps):
     fleet_opt_core.RustPopulation
     """
     return rust_net.hot_start(python_pop_to_rust_format(data, index_maps))
+
+def optimize(
+    rust_net, population, notebook=False, progress_path=None, disable_pb=False,
+    **kwargs
+    ):
+    """
+    RustNetwork.optimize() with the progress display of Network.optimize().
+
+    Parameters
+    ----------
+    rust_net : fleet_opt_core.RustNetwork
+    population : fleet_opt_core.RustPopulation
+        From rust_net.cold_start() or hot_start().
+    notebook : bool
+        True draws the display in the notebook cell, False in the terminal.
+    progress_path : str
+        File to keep the progress record in, replacing any existing file. By
+        default a temporary file is used.
+    disable_pb : bool
+        True shows no display.
+    **kwargs
+        Other arguments of RustNetwork.optimize().
+
+    Returns
+    -------
+    population, generations : as RustNetwork.optimize()
+    """
+    with progress_session(progress_path, notebook=notebook, disable=disable_pb) as path:
+
+        return rust_net.optimize(
+            population, disable_pb=True, progress_path=path, **kwargs
+            )
 
 def rust_pop_to_python_format(rust_population, index_maps):
     """

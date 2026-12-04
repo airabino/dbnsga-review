@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 
 mod types;
 mod network;
+mod progress;
 pub(crate) mod solve;
 pub(crate) mod evaluate;
 pub(crate) mod ga;

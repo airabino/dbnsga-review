@@ -1,9 +1,11 @@
 // =============================================================================
-// evaluate.rs — Objective evaluation and constraint checking.
+// evaluate.rs — Objective evaluation and constraint penalties.
 //
-// Each function takes an immutable &NetworkData and &Solution and returns
-// a scalar f64 cost (or bool for constraints).  They mirror the Python
-// objective classes in src/optimization/objective.py.
+// Each objective function takes an immutable &NetworkData and &Solution and
+// returns a scalar f64 cost. They mirror the Python objective classes in
+// src_new/optimization/objective.py. Constraints mirror
+// src_new/optimization/constraint.py: each returns a penalty (0 when
+// satisfied) that is summed into Solution.penalty.
 //
 // NPV formula (matching Python):
 //   cost += initial_cost          (period 0, no discounting)
@@ -14,27 +16,22 @@
 use crate::types::*;
 
 // ---------------------------------------------------------------------------
-// Public dispatch — evaluate all objectives and one constraint
+// Public dispatch — evaluate all objectives and constraints
 // ---------------------------------------------------------------------------
 
-/// Populate solution.fitness and solution.compliant from NetworkData.objectives
-/// and NetworkData.constraints.  solution.tours and supply_events must already
-/// be populated by solve().
+/// Populate solution.fitness and solution.penalty from NetworkData.objectives
+/// and NetworkData.constraints. solution.tours and supply_events must already
+/// be populated by solve(). Mirrors Python's Solution.evaluate().
 pub fn evaluate(data: &NetworkData, solution: &mut Solution) {
     solution.fitness.clear();
 
     for obj in &data.objectives {
         let value = match obj {
-            ObjectiveKind::InitialCost => initial_cost(data, solution),
-            ObjectiveKind::DailyCost { emissions_cost: ec } => daily_cost(data, solution, *ec),
             ObjectiveKind::Capital { discount_rate } => {
                 capital_cost(data, solution, *discount_rate)
             }
             ObjectiveKind::Operational { schedules_per_period, discount_rate } => {
                 operational_cost(data, solution, *schedules_per_period, *discount_rate)
-            }
-            ObjectiveKind::Emissions => {
-                emissions_cost(data, solution)
             }
             ObjectiveKind::FleetPortion { included } => {
                 fleet_portion_cost(solution, included)
@@ -48,70 +45,11 @@ pub fn evaluate(data: &NetworkData, solution: &mut Solution) {
         solution.fitness.push(value);
     }
 
-    solution.compliant = fleet_portion_compliant(data, solution)
-        && port_limit_compliant(data, solution)
-        && lot_size_limit_compliant(data, solution);
-}
-
-// ---------------------------------------------------------------------------
-// InitialCost — unit_cost per vehicle + unit_cost per port (no amortisation)
-// Mirrors Python's Initial_Cost.evaluate_solution()
-// ---------------------------------------------------------------------------
-
-fn initial_cost(data: &NetworkData, solution: &Solution) -> f64 {
-    let mut cost = 0.0;
-
-    // Vehicles — fixed_cost applied once per (depot, vehicle_type) pair
-    for vt_indices in &solution.vehicles {
-        let mut seen_types: Vec<usize> = Vec::new();
-        for &vt_idx in vt_indices {
-            let vt = &data.vehicle_types[vt_idx];
-            let mut initial = vt.unit_cost;
-            if !seen_types.contains(&vt_idx) {
-                initial += vt.fixed_cost;
-                seen_types.push(vt_idx);
-            }
-            cost += initial;
-        }
-    }
-
-    // Ports — fixed_cost applied once per (depot, port_type) pair
-    for pt_indices in &solution.ports {
-        let mut seen_types: Vec<usize> = Vec::new();
-        for &pt_idx in pt_indices {
-            let pt = &data.port_types[pt_idx];
-            let mut initial = pt.unit_cost;
-            if !seen_types.contains(&pt_idx) {
-                initial += pt.fixed_cost;
-                seen_types.push(pt_idx);
-            }
-            cost += initial;
-        }
-    }
-
-    cost
-}
-
-// ---------------------------------------------------------------------------
-// DailyCost — tour_duration × vehicle.operational_cost
-//           + energy × port.operational_cost
-//           + energy × port.emissions × emissions_cost
-// Mirrors Python's Daily_Cost.evaluate_solution()
-// ---------------------------------------------------------------------------
-
-fn daily_cost(data: &NetworkData, solution: &Solution, ec: f64) -> f64 {
-    let v: f64 = solution.tours.iter()
-        .map(|t| t.duration * data.vehicle_types[t.vehicle_type_idx].operational_cost)
-        .sum();
-
-    let p: f64 = solution.supply_events.iter()
-        .map(|e| {
-            let pt = &data.port_types[e.port_type_idx];
-            e.energy * pt.operational_cost + e.energy * pt.emissions * ec
-        })
-        .sum();
-
-    v + p
+    // solve() has already reset the penalty, or made it infinite if trips were
+    // dropped
+    solution.penalty += fleet_portion_penalty(data, solution)
+        + port_limit_penalty(data, solution)
+        + lot_size_limit_penalty(data, solution);
 }
 
 // ---------------------------------------------------------------------------
@@ -126,7 +64,7 @@ fn capital_cost(data: &NetworkData, solution: &Solution, discount_rate: f64) -> 
     let d = 1.0 + discount_rate;
 
     // Vehicles — fixed_cost applied once per (depot, vehicle_type) pair
-    for (depot_idx, vt_indices) in solution.vehicles.iter().enumerate() {
+    for vt_indices in &solution.vehicles {
         let mut seen_types: Vec<usize> = Vec::new();
 
         for &vt_idx in vt_indices {
@@ -145,21 +83,19 @@ fn capital_cost(data: &NetworkData, solution: &Solution, discount_rate: f64) -> 
             }
             cost += vt.disposal_cost / d.powi(sp as i32);
         }
-
-        let _ = depot_idx; // suppress unused warning
     }
 
-    // Ports — fixed_cost applied once per (depot, port_type) pair
-    for (depot_idx, pt_indices) in solution.ports.iter().enumerate() {
+    // Ports — fixed_cost applied once per (depot, supply_type) pair
+    for st_indices in &solution.ports {
         let mut seen_types: Vec<usize> = Vec::new();
 
-        for &pt_idx in pt_indices {
-            let pt = &data.port_types[pt_idx];
+        for &st_idx in st_indices {
+            let pt = &data.supply_types[st_idx];
 
             let mut initial = pt.unit_cost;
-            if !seen_types.contains(&pt_idx) {
+            if !seen_types.contains(&st_idx) {
                 initial += pt.fixed_cost;
-                seen_types.push(pt_idx);
+                seen_types.push(st_idx);
             }
 
             cost += initial;
@@ -169,8 +105,6 @@ fn capital_cost(data: &NetworkData, solution: &Solution, discount_rate: f64) -> 
             }
             cost += pt.disposal_cost / d.powi(sp as i32);
         }
-
-        let _ = depot_idx;
     }
 
     cost
@@ -203,7 +137,7 @@ fn operational_cost(
 
     // Port energy costs
     for event in &solution.supply_events {
-        let pt = &data.port_types[event.port_type_idx];
+        let pt = &data.supply_types[event.supply_type_idx];
         let period_cost = schedules_per_period * event.energy * pt.operational_cost;
         let sp = pt.service_periods;
         for p in 0..sp {
@@ -215,35 +149,30 @@ fn operational_cost(
 }
 
 // ---------------------------------------------------------------------------
-// Emissions_Cost — sum of port.emissions × event.energy over supply events.
-// Mirrors Python's Emissions_Cost.evaluate_solution()
+// Fraction of the fleet (across all depots) whose vehicle type is in
+// `included`. Returns None for an empty fleet (Python divides by zero).
+// Shared by the FleetPortion objective and the Fleet_Portion constraint.
 // ---------------------------------------------------------------------------
 
-fn emissions_cost(
-    data:     &NetworkData,
-    solution: &Solution,
-) -> f64 {
-    solution.supply_events.iter()
-        .map(|e| e.energy * data.port_types[e.port_type_idx].emissions)
-        .sum()
-}
-
-// ---------------------------------------------------------------------------
-// FleetPortion objective — fraction of the fleet (across all depots) whose
-// vehicle type is in `included`. Mirrors Python's Minimize_Fleet_Portion.
-// ---------------------------------------------------------------------------
-
-fn fleet_portion_cost(solution: &Solution, included: &[usize]) -> f64 {
+fn fleet_portion(solution: &Solution, included: &[usize]) -> Option<f64> {
     let total: usize = solution.vehicles.iter().map(|v| v.len()).sum();
     if total == 0 {
-        return 0.0;
+        return None;
     }
 
     let count: usize = solution.vehicles.iter().flatten()
         .filter(|&&vt_idx| included.contains(&vt_idx))
         .count();
 
-    count as f64 / total as f64
+    Some(count as f64 / total as f64)
+}
+
+// ---------------------------------------------------------------------------
+// FleetPortion objective. Mirrors Python's Minimize_Fleet_Portion.
+// ---------------------------------------------------------------------------
+
+fn fleet_portion_cost(solution: &Solution, included: &[usize]) -> f64 {
+    fleet_portion(solution, included).unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -264,54 +193,47 @@ fn depot_capacity_cost(solution: &Solution, pricing: &[Vec<(usize, f64)>]) -> f6
 }
 
 // ---------------------------------------------------------------------------
-// Fleet_Portion constraint — fraction of fleet that is an "included" type
-// must be ≥ fleet_portion_min.  Empty included list means no constraint.
+// Fleet_Portion constraint — penalty if the fraction of the fleet that is an
+// "included" type is below fleet_portion_min.
+// Mirrors Python's Fleet_Portion.evaluate().
 // ---------------------------------------------------------------------------
 
-fn fleet_portion_compliant(data: &NetworkData, solution: &Solution) -> bool {
-    let included = &data.constraints.fleet_portion_included;
-    if included.is_empty() {
-        return true;
+fn fleet_portion_penalty(data: &NetworkData, solution: &Solution) -> f64 {
+    let c = &data.constraints;
+    if !c.fleet_portion_active {
+        return 0.0;
     }
 
-    let total: usize = solution.vehicles.iter().map(|v| v.len()).sum();
-    if total == 0 {
-        return true;
+    match fleet_portion(solution, &c.fleet_portion_included) {
+        Some(portion) if portion < c.fleet_portion_min => c.fleet_portion_penalty,
+        _ => 0.0,
     }
-
-    let count: usize = solution.vehicles.iter().flatten()
-        .filter(|&&vt_idx| included.contains(&vt_idx))
-        .count();
-
-    (count as f64 / total as f64) >= data.constraints.fleet_portion_min
 }
 
 // ---------------------------------------------------------------------------
-// Port_Limit constraint — number of ports at each depot must not exceed the
-// per-depot limit.  Empty limits vec means no constraint.
+// Port_Limit constraint — penalty for each depot whose number of ports
+// exceeds its limit. Empty limits vec means no constraint.
+// Mirrors Python's Port_Limit.evaluate().
 // ---------------------------------------------------------------------------
 
-fn port_limit_compliant(data: &NetworkData, solution: &Solution) -> bool {
+fn port_limit_penalty(data: &NetworkData, solution: &Solution) -> f64 {
     let limits = &data.constraints.port_limits;
-    if limits.is_empty() {
-        return true;
-    }
-    limits.iter().enumerate().all(|(depot_idx, &limit)| {
-        solution.ports[depot_idx].len() <= limit
-    })
+    let violations = limits.iter().enumerate()
+        .filter(|&(depot_idx, &limit)| solution.ports[depot_idx].len() > limit)
+        .count();
+    violations as f64 * data.constraints.port_limit_penalty
 }
 
 // ---------------------------------------------------------------------------
-// Lot_Size_Limit constraint — number of vehicles at each depot must not
-// exceed the per-depot limit.  Empty limits vec means no constraint.
+// Lot_Size_Limit constraint — penalty for each depot whose number of vehicles
+// exceeds its limit. Empty limits vec means no constraint.
+// Mirrors Python's Lot_Size_Limit.evaluate().
 // ---------------------------------------------------------------------------
 
-fn lot_size_limit_compliant(data: &NetworkData, solution: &Solution) -> bool {
+fn lot_size_limit_penalty(data: &NetworkData, solution: &Solution) -> f64 {
     let limits = &data.constraints.lot_size_limits;
-    if limits.is_empty() {
-        return true;
-    }
-    limits.iter().enumerate().all(|(depot_idx, &limit)| {
-        solution.vehicles[depot_idx].len() <= limit
-    })
+    let violations = limits.iter().enumerate()
+        .filter(|&(depot_idx, &limit)| solution.vehicles[depot_idx].len() > limit)
+        .count();
+    violations as f64 * data.constraints.lot_size_limit_penalty
 }

@@ -2,20 +2,26 @@
 // nsga2.rs — NSGA-II loop: non-dominated sort, crowding distance, main loop.
 //
 // Implements the fast non-dominated sort (Deb 2002) and crowding-distance
-// selection exactly as the Python sorting.py + network.py optimize() do,
-// then wraps the full generation loop for exposure via RustNetwork.optimize().
+// selection as the Python sorting.py + network.py optimize() do, then wraps
+// the full generation loop for exposure via RustNetwork.optimize().
+// Initialization (cold_start here; hot starts are built in network.rs) is
+// separate from optimization: optimize() takes the initial population.
+//
+// Mirrors src_new/optimization/network.py: cold_start / optimize /
+// cull_identical / evaluate_population / rank_population / cull_population /
+// cross_population / mutate_population / compute_hypervolume.
 // =============================================================================
 
 use rand::Rng;
 use rand::seq::SliceRandom;
 use rayon::prelude::*;
-use indicatif::ProgressBar;
-use std::convert::TryFrom;
+use std::collections::HashMap;
 
 use crate::types::*;
 use crate::ga;
 use crate::solve;
 use crate::evaluate;
+use crate::progress::{tqdm_bar, ProgressWriter};
 
 // ---------------------------------------------------------------------------
 // fast_non_dominated_sort
@@ -144,47 +150,43 @@ pub fn crowding_distance_order(fitness: &[Vec<f64>]) -> Vec<usize> {
 // ---------------------------------------------------------------------------
 // rank_population
 //
-// Assigns solution.rank to every feasible solution using NSGA-II dominance.
-// Mirrors Python's Network.rank_population():
-//   - Viable (feasible + compliant) solutions are ranked first.
-//   - Non-viable (feasible but non-compliant) solutions are ranked above all
-//     viable solutions, with their own internal NSGA-II ordering.
-//   - Infeasible solutions are excluded entirely (kept but unranked).
-// Returns the subset that received a rank (viable + non-viable).
+// Assigns a rank to every solution. Mirrors Python's Network.rank_population():
+//   - Solutions are grouped by penalty, lowest penalty first (infinite last).
+//   - Each group is ranked with NSGA-II dominance (or the dense single-
+//     objective rank), offset so that every rank in a group is strictly
+//     higher than every rank in the groups before it.
+// Infeasible solutions never get here (see solve_and_evaluate_population).
 // ---------------------------------------------------------------------------
 
-pub fn rank_population(population: &mut Vec<Solution>, single_objective: bool) {
+pub fn rank_population(population: &mut [Solution], single_objective: bool) {
     let rank_fn: fn(&[Vec<f64>]) -> Vec<usize> = if single_objective {
         dense_rank_single_objective
     } else {
         fast_non_dominated_sort
     };
 
-    let viable:     Vec<usize> = (0..population.len())
-        .filter(|&i| population[i].feasible && population[i].compliant)
+    // Unique penalties in ascending order (np.unique)
+    let mut penalties: Vec<f64> = population.iter()
+        .map(|s| s.penalty)
         .collect();
-    let non_viable: Vec<usize> = (0..population.len())
-        .filter(|&i| population[i].feasible && !population[i].compliant)
-        .collect();
+    penalties.sort_by(|a, b| a.total_cmp(b));
+    penalties.dedup();
 
-    // Rank viable solutions
-    if !viable.is_empty() {
-        let fit: Vec<Vec<f64>> = viable.iter().map(|&i| population[i].fitness.clone()).collect();
+    let mut min_rank = 0usize;
+
+    for penalty in penalties {
+        let members: Vec<usize> = (0..population.len())
+            .filter(|&i| population[i].penalty == penalty)
+            .collect();
+
+        let fit: Vec<Vec<f64>> = members.iter().map(|&i| population[i].fitness.clone()).collect();
         let ranks = rank_fn(&fit);
-        for (pos, &idx) in viable.iter().enumerate() {
-            population[idx].rank = ranks[pos];
-        }
-    }
 
-    // Rank non-viable solutions above all viable ones
-    let viable_max_rank = viable.iter().map(|&i| population[i].rank).max().unwrap_or(0);
-
-    if !non_viable.is_empty() {
-        let fit: Vec<Vec<f64>> = non_viable.iter().map(|&i| population[i].fitness.clone()).collect();
-        let ranks = rank_fn(&fit);
-        for (pos, &idx) in non_viable.iter().enumerate() {
-            population[idx].rank = ranks[pos] + viable_max_rank + 1;
+        for (pos, &idx) in members.iter().enumerate() {
+            population[idx].update_rank(ranks[pos] + min_rank);
         }
+
+        min_rank += ranks.iter().copied().max().unwrap_or(0) + 1;
     }
 }
 
@@ -204,16 +206,17 @@ pub fn truncate_by_rank<R: Rng>(
     size: usize,
     rng:  &mut R,
 ) -> Vec<Solution> {
-    let mut ranked: Vec<usize> = (0..pool.len())
-        .filter(|&i| pool[i].rank != usize::MAX && pool[i].feasible)
-        .collect();
-
+    let mut ranked: Vec<usize> = (0..pool.len()).collect();
     ranked.sort_by_key(|&i| pool[i].rank);
 
     let mut next_gen: Vec<usize> = ranked.into_iter().take(size).collect();
 
+    if next_gen.is_empty() {
+        return Vec::new();
+    }
+
     let current = next_gen.len();
-    if current < size && current > 0 {
+    if current < size {
         let extras: Vec<usize> = (0..size - current)
             .map(|_| next_gen[rng.gen_range(0..current)])
             .collect();
@@ -224,21 +227,57 @@ pub fn truncate_by_rank<R: Rng>(
 }
 
 // ---------------------------------------------------------------------------
+// cull_identical
+//
+// Where solutions are identical in fitness and penalty, keeps only
+// the oldest (the last of them if several share the greatest age); the
+// remaining order is unchanged. Mirrors Python's Network.cull_identical().
+// ---------------------------------------------------------------------------
+
+pub fn cull_identical(population: Vec<Solution>) -> Vec<Solution> {
+    // Adding 0.0 turns -0.0 into 0.0, which compare equal in Python
+    let key = |sol: &Solution| -> Vec<u64> {
+        sol.fitness.iter()
+            .chain(std::iter::once(&sol.penalty))
+            .map(|&v| (v + 0.0).to_bits())
+            .collect()
+    };
+
+    let mut oldest: HashMap<Vec<u64>, usize> = HashMap::new();
+    for (i, sol) in population.iter().enumerate() {
+        let kept = oldest.entry(key(sol)).or_insert(i);
+        if sol.age >= population[*kept].age {
+            *kept = i;
+        }
+    }
+
+    let mut keep: Vec<bool> = vec![false; population.len()];
+    for &i in oldest.values() {
+        keep[i] = true;
+    }
+
+    population.into_iter()
+        .zip(keep)
+        .filter_map(|(sol, kept)| if kept { Some(sol) } else { None })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // cull_population
 //
 // Selects `size` solutions from `pool` using front rank then crowding
-// distance, exactly as Python's Network.cull_population().
+// distance, as Python's Network.cull_population(). A pool smaller than
+// `size` is filled up with random copies of the selected solutions.
 // ---------------------------------------------------------------------------
 
 pub fn cull_population<R: Rng>(
     pool:             Vec<Solution>,
     size:             usize,
-    corner_depth:     usize,
     single_objective: bool,
     rng:              &mut R,
 ) -> Vec<Solution> {
     let n = pool.len();
-    if n <= size {
+    if n == size {
         return pool;
     }
 
@@ -251,55 +290,17 @@ pub fn cull_population<R: Rng>(
         return truncate_by_rank(pool, size, rng);
     }
 
-    // Collect ranks; exclude infeasible (rank = usize::MAX)
-    let ranked: Vec<usize> = (0..n)
-        .filter(|&i| pool[i].rank != usize::MAX && pool[i].feasible)
-        .collect();
-
-    // Shadow vec of effective ranks — mirrors Python's local `rank` dict.
-    // Corner overrides write here only, leaving pool[i].rank untouched.
-    let mut effective_rank: Vec<usize> = pool.iter().map(|s| s.rank).collect();
-
-    // ---- Spread-Elitism: override corner extrema to rank 0 -----------------
-    // Mirrors Python:
-    //   candidates_array = np.array(candidates)
-    //   indices = np.argsort(candidates_array, axis=0)
-    //   min_indices = indices[:corner_depth].flatten()
-    //   max_indices = indices[-corner_depth:].flatten()
-    //   corner_points = set([*min_indices, *max_indices])
-    //   for cp in corner_points: rank[cp] = 0
-    if corner_depth > 0 {
-        let n_obj = if n > 0 { pool[0].fitness.len() } else { 0 };
-        let depth = corner_depth.min(n);
-
-        for obj in 0..n_obj {
-            // Sort all population indices by this objective (ascending).
-            let mut order: Vec<usize> = (0..n).collect();
-            order.sort_by(|&a, &b| pool[a].fitness[obj].total_cmp(&pool[b].fitness[obj]));
-
-            // First `depth` entries = minima; last `depth` entries = maxima.
-            // Writing 0 is idempotent so duplicates across objectives are fine.
-            for &idx in order.iter().take(depth) {
-                effective_rank[idx] = 0;
-            }
-            for &idx in order.iter().rev().take(depth) {
-                effective_rank[idx] = 0;
-            }
-        }
-    }
-    // ------------------------------------------------------------------------
-
-    let max_rank = ranked.iter().map(|&i| effective_rank[i]).max().unwrap_or(0);
+    let max_rank = pool.iter().map(|s| s.rank).max().unwrap_or(0);
 
     // Crowding-distance order over all candidates (global, like Python)
-    let all_fitness: Vec<Vec<f64>> = (0..n).map(|i| pool[i].fitness.clone()).collect();
-    let cd_order = crowding_distance_order(&all_fitness);
+    let fitness: Vec<Vec<f64>> = pool.iter().map(|s| s.fitness.clone()).collect();
+    let cd_order = crowding_distance_order(&fitness);
 
     let mut next_gen: Vec<usize> = Vec::with_capacity(size);
 
     'outer: for front_rank in 0..=max_rank {
-        let in_front: Vec<usize> = ranked.iter().copied()
-            .filter(|&i| effective_rank[i] == front_rank)
+        let in_front: Vec<usize> = (0..n)
+            .filter(|&i| pool[i].rank == front_rank)
             .collect();
 
         let remaining = size.saturating_sub(next_gen.len());
@@ -322,9 +323,13 @@ pub fn cull_population<R: Rng>(
         }
     }
 
-    // If still short (e.g. all infeasible), fill by random duplication
+    if next_gen.is_empty() {
+        return Vec::new();
+    }
+
+    // If still short (small pool), fill by random duplication
     let current = next_gen.len();
-    if current < size && !next_gen.is_empty() {
+    if current < size {
         let extras: Vec<usize> = (0..size - current)
             .map(|_| next_gen[rng.gen_range(0..current)])
             .collect();
@@ -335,10 +340,217 @@ pub fn cull_population<R: Rng>(
 }
 
 // ---------------------------------------------------------------------------
+// solve_and_evaluate_population (parallel)
+//
+// Mirrors Python's Network.evaluate_population(): solve, then evaluate.
+// Infeasible solutions (no feasible tour at all) are removed.
+// ---------------------------------------------------------------------------
+
+fn solve_and_evaluate_population(data: &NetworkData, population: &mut Vec<Solution>) {
+    population.par_iter_mut().for_each(|sol| {
+        solve::solve(data, sol);
+        if sol.feasible {
+            evaluate::evaluate(data, sol);
+        }
+    });
+
+    population.retain(|sol| sol.feasible);
+}
+
+// ---------------------------------------------------------------------------
+// hypervolume
+//
+// Exact hypervolume (minimisation) dominated by `points` and bounded by
+// `reference`, for any number of objectives. Stands in for pygmo's
+// hypervolume(points).compute(reference), which picks between 2D, 3D and
+// N-dimensional algorithms:
+//   - 2 objectives: sweep, O(n log n).
+//   - 3 or more: points are taken worst-first in the last objective, so the
+//     volume each adds to the points after it is a slab whose cross-section
+//     has one objective fewer (the recursion of the WFG algorithm). Three
+//     objectives cost O(n^2 log n); the cost grows quickly from there.
+// No point may exceed `reference`. Points are sorted on all objectives first,
+// so rounding, and hence the result, does not depend on their order.
+// ---------------------------------------------------------------------------
+
+pub fn hypervolume(mut points: Vec<Vec<f64>>, reference: &[f64]) -> f64 {
+    let m = reference.len();
+    if points.is_empty() || m == 0 {
+        return 0.0;
+    }
+
+    // Ascending on the last objective, ties broken by the ones before it
+    points.sort_by(|a, b| {
+        a.iter().rev()
+            .zip(b.iter().rev())
+            .map(|(x, y)| x.total_cmp(y))
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    if m == 1 {
+        return reference[0] - points[0][0];
+    }
+
+    if m == 2 {
+        let mut area  = 0.0;
+        let mut bound = reference[0];
+        for p in &points {
+            if p[0] < bound {
+                area += (bound - p[0]) * (reference[1] - p[1]);
+                bound = p[0];
+            }
+        }
+        return area;
+    }
+
+    let last = m - 1;
+    let sub_reference = &reference[..last];
+    let mut volume = 0.0;
+
+    // Worst last objective first: every point in points[..i] is at least as
+    // good as points[i] in it
+    for i in (0..points.len()).rev() {
+        let p = &points[i];
+        let height = reference[last] - p[last];
+        if height <= 0.0 {
+            continue;
+        }
+
+        // The remaining points, limited to the region dominated by p
+        let mut limited: Vec<Vec<f64>> = points[..i].iter()
+            .map(|q| p[..last].iter().zip(q).map(|(a, b)| a.max(*b)).collect())
+            .collect();
+
+        // The 2D sweep skips dominated points itself
+        if last > 2 {
+            limited = non_dominated_points(limited);
+        }
+
+        let section: f64 = p[..last].iter()
+            .zip(sub_reference)
+            .map(|(x, r)| r - x)
+            .product();
+
+        volume += height * (section - hypervolume(limited, sub_reference));
+    }
+
+    volume
+}
+
+/// Drop points that another point dominates or equals (one of each set of
+/// equal points is kept).
+fn non_dominated_points(points: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let covers = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| x <= y);
+
+    let mut kept: Vec<Vec<f64>> = Vec::new();
+    for point in points {
+        if kept.iter().any(|k| covers(k, &point)) {
+            continue;
+        }
+        kept.retain(|k| !covers(&point, k));
+        kept.push(point);
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// population_reference_point
+//
+// Worst value of each objective over the whole population. Mirrors the
+// reference_point set once, from the initial population, in Python's
+// Network.optimize(). Empty if the population is.
+// ---------------------------------------------------------------------------
+
+fn population_reference_point(population: &[Solution]) -> Vec<f64> {
+    let mut reference: Vec<f64> = Vec::new();
+    for sol in population {
+        if reference.is_empty() {
+            reference.clone_from(&sol.fitness);
+        } else {
+            for (r, &value) in reference.iter_mut().zip(&sol.fitness) {
+                *r = r.max(value);
+            }
+        }
+    }
+    reference
+}
+
+// ---------------------------------------------------------------------------
+// compute_hypervolume
+//
+// Progress measure for early termination, higher is better. Mirrors Python's
+// Network.compute_hypervolume():
+//   - Population of 0 or 1: -(i64::MAX), as Python's -sys.maxsize (finite, so valid JSON).
+//   - Single objective: negated mean fitness of the population.
+//   - Otherwise: hypervolume of the first front (rank 0) relative to
+//     `reference`. Points that are not strictly better than it in every
+//     objective add no volume and are ignored; 0 if none are left.
+// ---------------------------------------------------------------------------
+
+pub fn compute_hypervolume(
+    population:       &[Solution],
+    reference:        &[f64],
+    single_objective: bool,
+) -> f64 {
+    if population.len() <= 1 {
+        return -(i64::MAX as f64);
+    }
+
+    if single_objective {
+        let total: f64 = population.iter().map(|s| s.fitness[0]).sum();
+        return -total / population.len() as f64;
+    }
+
+    let points: Vec<Vec<f64>> = population.iter()
+        .filter(|s| s.rank == 0)
+        .filter(|s| s.fitness.iter().zip(reference).all(|(x, r)| x < r))
+        .map(|s| s.fitness.clone())
+        .collect();
+
+    hypervolume(points, reference)
+}
+
+// ---------------------------------------------------------------------------
+// cold_start
+//
+// Randomly generate an initial population. Mirrors Python's
+// Network.cold_start(). `greedy` selects greedy successor generation
+// (ga::generate_successors_greedy); dirichlet_alpha_min / dirichlet_alpha_max
+// bound the Dirichlet concentration used by ga::generate_solution().
+// Solutions are generated sequentially on the seeded RNG, so a given seed
+// always gives the same population. They are not solved or evaluated here;
+// optimize() does that.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn cold_start<R: Rng>(
+    data:                &NetworkData,
+    population_size:     usize,
+    greedy:              bool,
+    dirichlet_alpha_min: f64,
+    dirichlet_alpha_max: f64,
+    disable_pb:          bool,
+    rng:                 &mut R,
+) -> Vec<Solution> {
+    let bar = tqdm_bar(population_size, disable_pb);
+
+    let population = (0..population_size)
+        .map(|_| {
+            bar.inc(1);
+            ga::generate_solution(data, greedy, dirichlet_alpha_min, dirichlet_alpha_max, rng)
+        })
+        .collect();
+
+    bar.finish();
+    population
+}
+
+// ---------------------------------------------------------------------------
 // optimize — main NSGA-II loop
 //
-// Exposed via RustNetwork.optimize(). Sequential evaluation here; Rayon
-// parallelisation is added in Step 6.
+// Exposed via RustNetwork.optimize(). Solving and evaluation run in parallel
+// with Rayon; the GA operators run sequentially on the seeded RNG.
 // ---------------------------------------------------------------------------
 
 /// Per-solution statistics snapshot (mirrors Python's Solution.statistics()).
@@ -347,24 +559,30 @@ pub struct SolutionStats {
     pub rank: usize,
     pub age: usize,
     pub fitness: Vec<f64>,
-    pub compliant: bool,
+    pub penalty: f64,
+    pub feasible: bool,
 }
 
 /// Per-generation snapshot: one SolutionStats per individual in the population.
 #[derive(Clone, Debug)]
 pub struct GenerationStats {
+    /// Generation number (0 = initial population), as in Python's
+    /// generations dict keys.
+    pub generation: usize,
     pub stats: Vec<SolutionStats>,
 }
 
 impl GenerationStats {
     /// Capture a snapshot of the current population.
-    fn capture(population: &[Solution]) -> Self {
+    fn capture(generation: usize, population: &[Solution]) -> Self {
         GenerationStats {
+            generation,
             stats: population.iter().map(|sol| SolutionStats {
                 rank: sol.rank,
                 age: sol.age,
                 fitness: sol.fitness.clone(),
-                compliant: sol.compliant,
+                penalty: sol.penalty,
+                feasible: sol.feasible,
             }).collect(),
         }
     }
@@ -372,71 +590,80 @@ impl GenerationStats {
 
 pub struct OptimizeResult {
     pub population: Vec<Solution>,
-    pub generations: usize,
-    /// Per-generation statistics: index 0 = initial population, 1..N = after each generation.
+    /// Stored per-generation statistics, in generation order.
     pub generation_stats: Vec<GenerationStats>,
 }
 
+/// Run NSGA-II from `population`, which comes from cold_start() or a hot
+/// start (Python's Network.optimize(population=...)). It is solved,
+/// evaluated, ranked and culled (or filled up) to `population_size` before the generation loop.
+///
+/// When `mutation_probability` > 0, each generation mutates the offspring and
+/// the existing solutions. With `preserve_pareto`, existing rank-0 solutions
+/// are also carried over unmutated, and the mutated ones are empty copies.
+/// Without it, existing solutions are mutated in place, so nothing is carried
+/// over unmutated. When `mutation_probability` is 0,
+/// the whole population is carried over.
+///
+/// The run stops early when the hypervolume of the first front stops
+/// improving (see `improvement_threshold` / `retries` in the loop).
+///
+/// `progress` optionally records each generation for the progress tracker.
+#[allow(clippy::too_many_arguments)]
 pub fn optimize<R: Rng>(
     data:                    &NetworkData,
+    population:              Vec<Solution>,
     max_iter:                usize,
     min_iter:                usize,
-    initial_population_size: usize,
     population_size:         usize,
     mutation_probability:    f64,
     crossover_probability:   f64,
-    survival_threshold:      usize,
+    preserve_pareto:         bool,
+    improvement_threshold:   f64,
     retries:                 usize,
-    corner_depth:            usize,
-    same_depot:              bool,
+    store:                   bool,
     store_interval:          usize,
+    disable_pb:              bool,
+    mut progress:            Option<ProgressWriter>,
     rng:                     &mut R,
 ) -> OptimizeResult {
 
     let single_objective = data.objectives.len() == 1;
+    let store_interval   = store_interval.max(1);
+
+    if let Some(writer) = progress.as_mut() {
+        writer.start(max_iter, min_iter, retries, single_objective);
+    }
 
     // ---- initial population ------------------------------------------------
-    let mut population: Vec<Solution> = (0..initial_population_size)
-        .map(|_| ga::generate_solution(data, rng))
-        .collect();
+    let mut population = population;
 
-    population.par_iter_mut().for_each(|sol| {
-        solve::solve(data, sol, same_depot);
-        if sol.feasible {
-            evaluate::evaluate(data, sol);
-        }
-    });
-
-    // Cull initial population by crowding distance (mirrors Python:
-    //   candidates = [list(s.fitness.values()) for s in population]
-    //   order = crowding_distance_assignment(candidates)
-    //   population = [population[o] for o in order][:population_size]
-    // if population.len() > population_size {
-    //     let all_fitness: Vec<Vec<f64>> = population.iter()
-    //         .map(|s| s.fitness.clone())
-    //         .collect();
-    //     let cd_order = crowding_distance_order(&all_fitness);
-    //     let selected: Vec<Solution> = cd_order.into_iter()
-    //         .take(population_size)
-    //         .map(|i| population[i].clone())
-    //         .collect();
-    //     population = selected;
-    // }
+    solve_and_evaluate_population(data, &mut population);
 
     rank_population(&mut population, single_objective);
+    population = cull_population(population, population_size, single_objective, rng);
 
     // ---- generation history ------------------------------------------------
-    let mut generation_stats: Vec<GenerationStats> = Vec::with_capacity(max_iter + 1);
-    generation_stats.push(GenerationStats::capture(&population));
+    let mut generation_stats: Vec<GenerationStats> = Vec::new();
+    if store {
+        generation_stats.push(GenerationStats::capture(0, &population));
+    }
 
     // ---- generation loop ---------------------------------------------------
-    let mut generations_run = 0usize;
-    let mut retries_used    = 0usize;
+    let mut retries_used      = 0usize;
+    // Fixed for the whole run, so hypervolumes of different generations compare
+    let reference_point      = population_reference_point(&population);
+    let mut best_hypervolume =
+        compute_hypervolume(&population, &reference_point, single_objective);
 
-    let max_iter_u64 = u64::try_from(max_iter).unwrap();
+    if let Some(writer) = progress.as_mut() {
+        writer.iteration(0, best_hypervolume, best_hypervolume, 0);
+    }
+    let mut converged = false;
 
-    let bar = ProgressBar::new(max_iter_u64);
-    for _gen in 0..max_iter {
+    let bar = tqdm_bar(max_iter, disable_pb);
+
+    for idx in 0..max_iter {
 
         bar.inc(1);
 
@@ -444,68 +671,107 @@ pub fn optimize<R: Rng>(
             sol.age += 1;
         }
 
-        // Crossover + Mutation: shuffle pool, pair consecutive parents
+        // Crossover: shuffle the pool, pair consecutive parents; each pair
+        // produces two children (Python's cross_population).
+        // population_size is made even in RustNetwork.optimize(), so every
+        // parent has a partner once the population has been culled.
         population.shuffle(rng);
 
-        let mut offspring: Vec<Solution> = Vec::with_capacity(population_size);
-        for chunk in population.chunks(2) {
-            match chunk {
-                [pa, pb] => {
-                    offspring.push(ga::mate_mutate(data, pa, pb, crossover_probability, mutation_probability, rng));
-                    offspring.push(ga::mate_mutate(data, pb, pa, crossover_probability, mutation_probability, rng));
-                }
-                [pa] => {
-                    // Odd population — duplicate
-                    offspring.push(pa.clone());
-                }
-                _ => {}
-            }
+        let mut offspring: Vec<Solution> = Vec::with_capacity(population.len());
+        for pair in population.chunks_exact(2) {
+            let (pa, pb) = (&pair[0], &pair[1]);
+            offspring.push(ga::cross(data, pa, pb, crossover_probability, rng));
+            offspring.push(ga::cross(data, pb, pa, crossover_probability, rng));
         }
 
-        // Solve + evaluate offspring (parallel)
-        offspring.par_iter_mut().for_each(|sol| {
-            solve::solve(data, sol, same_depot);
-            if sol.feasible {
-                evaluate::evaluate(data, sol);
-            }
-        });
+        // Mutation (only when probability > 0): the offspring and the existing
+        // solutions are all mutated. With preserve_pareto the current first
+        // front (rank 0) is kept as is, and it is empty copies of the existing
+        // solutions (no rank or age) that are mutated; otherwise the existing
+        // solutions themselves are mutated. Without mutation the whole
+        // population is preserved and only the offspring are evaluated.
+        let preserved: Vec<Solution>;
+        let mut altered: Vec<Solution> = offspring;
 
-        // Combine, rank, cull
-        let mut pool = population;
-        pool.extend(offspring);
+        if mutation_probability > 0.0 {
+            if preserve_pareto {
+                altered.extend(population.iter().map(|s| s.empty_copy()));
+                preserved = population.into_iter().filter(|s| s.rank == 0).collect();
+            } else {
+                altered.extend(population);
+                preserved = Vec::new();
+            }
+
+            for sol in altered.iter_mut() {
+                ga::mutate(data, sol, mutation_probability, rng);
+                // Mutated solutions lose their rank until ranked again below.
+                sol.update_rank(usize::MAX);
+            }
+        } else {
+            preserved = population;
+        }
+
+        // Solve + evaluate (parallel). Preserved solutions keep their existing
+        // solved state and fitness.
+        solve_and_evaluate_population(data, &mut altered);
+
+        // Combine (preserved first, as in Python), rank, cull
+        let mut pool = preserved;
+        pool.extend(altered);
+
+        if mutation_probability > 0.0 {
+            pool = cull_identical(pool);
+        }
 
         rank_population(&mut pool, single_objective);
-        population = cull_population(pool, population_size, corner_depth, single_objective, rng);
+        population = cull_population(pool, population_size, single_objective, rng);
 
-        generations_run += 1;
+        let current_hypervolume =
+            compute_hypervolume(&population, &reference_point, single_objective);
 
-        // Store statistics only on multiples of store_interval.
-        // Mirrors Python: if (idx + 1) % store_interval == 0.
-        // store_interval=1 (default) stores every generation.
-        if store_interval == 0 || generations_run % store_interval == 0 {
-            generation_stats.push(GenerationStats::capture(&population));
+        // Mirrors Python: if store and (idx + 1) % store_interval == 0
+        if store && (idx + 1) % store_interval == 0 {
+            generation_stats.push(GenerationStats::capture(idx + 1, &population));
         }
 
-        // Mirror Python's survival_threshold / retries early-termination logic:
-        //   count age-0 solutions (offspring that survived into next generation);
-        //   if that count ≤ survival_threshold, increment retries_used;
-        //   if retries_used > retries, stop early.
-        if generations_run >= min_iter {
-            let remaining_offspring = population.iter().filter(|s| s.age == 0).count();
-            if remaining_offspring <= survival_threshold {
+        // Mirrors Python's early termination: once idx >= min_iter, if the
+        // hypervolume of the first front (see compute_hypervolume; mean fitness
+        // for a single objective) does not exceed the best so far
+        // (starting with that of the initial population) by more than
+        // a fraction improvement_threshold of it, increment retries_used,
+        // otherwise reset it to 0; if retries_used > retries, stop early.
+        if idx >= min_iter {
+            // abs(): the single-objective measure is usually negative
+            let retry = best_hypervolume + improvement_threshold * best_hypervolume.abs()
+                >= current_hypervolume;
+            best_hypervolume = best_hypervolume.max(current_hypervolume);
+
+            if retry {
                 retries_used += 1;
+            } else {
+                retries_used = 0;
             }
-            if retries_used > retries {
-                break;
-            }
+
+            converged = retries_used > retries;
+        }
+
+        if let Some(writer) = progress.as_mut() {
+            writer.iteration(idx + 1, current_hypervolume, best_hypervolume, retries_used);
+        }
+
+        if converged {
+            break;
         }
     }
 
     bar.finish();
 
+    if let Some(writer) = progress.as_mut() {
+        writer.end(if converged { "converged" } else { "max_iter" });
+    }
+
     OptimizeResult {
         population,
-        generations: generations_run,
         generation_stats,
     }
 }

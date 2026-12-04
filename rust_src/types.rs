@@ -1,5 +1,5 @@
-// Suppress dead-code warnings for fields and methods defined in this step but
-// not yet called — they will be used as Steps 4–6 are implemented.
+// Some fields are carried for completeness / Python parity but not read by
+// every code path.
 #![allow(dead_code)]
 
 // =============================================================================
@@ -8,15 +8,19 @@
 // Design principles:
 //   - All Python dicts and NetworkX graph lookups are replaced with flat Vec
 //     arrays and pre-computed matrices, eliminating Python object overhead.
-//   - Successor encoding: indices 0..n_trips are trip indices;
-//     indices n_trips..(n_trips + n_depots) are depot sentinels.
+//   - Successor encoding: indices 0..n_trips are trip indices; the value
+//     n_trips is the single depot sentinel (Python's 'depot' string).
 //   - NetworkData is immutable after construction and shared read-only across
-//     all Rayon threads (satisfies Rust's Sync requirement without locks).
+//     all Rayon threads (it contains only Vecs and plain values, so it is
+//     automatically Send + Sync).
 //   - Solution is Clone so offspring can be created from parents.
+//
+// Mirrors src_new/optimization: Vehicle_Type, Port_Type (supply types),
+// Solution, objectives and penalty-based constraints.
 // =============================================================================
 
 // -----------------------------------------------------------------------------
-// Vehicle and port type definitions
+// Vehicle and supply (port) type definitions
 // -----------------------------------------------------------------------------
 
 /// Performance and cost parameters for one vehicle type (e.g. SRBEV, ICEV).
@@ -24,8 +28,8 @@
 /// no heap allocation per instance, full cache locality.
 #[derive(Clone, Debug)]
 pub struct VehicleType {
-    /// J — maximum energy storage capacity.
-    pub capacity: f64,
+    /// J — maximum energy storage capacity (Python: energy_capacity).
+    pub energy_capacity: f64,
     /// J/s — maximum charge or fuel rate (vehicle-side limit).
     pub resupply_rate: f64,
     /// J/m — energy consumed per metre of travel.
@@ -44,7 +48,7 @@ pub struct VehicleType {
     pub service_periods: usize,
     /// $/s — time-based operational cost (driver pay, etc.) per second of tour.
     pub operational_cost: f64,
-    /// Indices into NetworkData::port_types for compatible supply types.
+    /// Indices into NetworkData::supply_types for compatible supply types.
     /// Replaces Python's supply_types: List[str].
     pub supply_type_indices: Vec<usize>,
 }
@@ -57,9 +61,9 @@ impl VehicleType {
     }
 }
 
-/// Performance and cost parameters for one charging/fueling port type
-/// (e.g. AC-PLUG, DC-PANTO, DIESEL-PUMP).
-/// Replaces Python's Port_Type class.
+/// Performance and cost parameters for one supply type (charging/fueling
+/// port type, e.g. AC-PLUG, DC-PANTO, DIESEL-PUMP).
+/// Replaces Python's Port_Type class (held in Network.supply_types).
 #[derive(Clone, Debug)]
 pub struct PortType {
     /// J/s — maximum power output (port-side limit).
@@ -87,7 +91,7 @@ pub struct PortType {
 impl PortType {
     /// Time (s) required to restore `energy` joules to a vehicle, given the
     /// vehicle's maximum resupply_rate. Effective power is the minimum of
-    /// port and vehicle rates.
+    /// port and vehicle rates. Mirrors Port_Type.resupply_time().
     #[inline]
     pub fn resupply_time(&self, vehicle_resupply_rate: f64, energy: f64) -> f64 {
         let power = vehicle_resupply_rate.min(self.resupply_rate);
@@ -125,26 +129,23 @@ pub struct Trip {
 /// physical vehicle. Equivalent to Python's tour dict.
 ///
 /// tour.trips = [trip_A, ..., trip_Z] — real trip indices only, no sentinel brackets.
-/// Depot assignment is determined by voting and stored in start_depot_idx / end_depot_idx.
+/// The tour starts and ends at the same depot (Python's tour['depot']).
 #[derive(Clone, Debug, Default)]
 pub struct Tour {
     /// Ordered sequence of real trip indices: [trip_A, ..., trip_Z].
-    /// No depot sentinels — depot identity is in start_depot_idx / end_depot_idx.
     pub trips: Vec<usize>,
-    /// Index into NetworkData::vehicle_types.
+    /// Index into NetworkData::vehicle_types (Python: tour['vehicle_type']).
     pub vehicle_type_idx: usize,
-    /// Index into NetworkData::port_types (the supply type for this tour).
-    pub port_type_idx: usize,
-    /// Unique vehicle instance identifier within this solution.
+    /// Index into NetworkData::supply_types (Python: tour['supply_type']).
+    pub supply_type_idx: usize,
+    /// Unique vehicle instance identifier within this solution (Python: tour['vehicle_idx']).
     pub vehicle_instance_idx: usize,
-    /// Depot from which the vehicle departs (index into NetworkData::depot_location_indices).
-    pub start_depot_idx: usize,
-    /// Depot to which the vehicle returns (index into NetworkData::depot_location_indices).
-    /// Equal to start_depot_idx when same_depot=true.
-    pub end_depot_idx: usize,
-    /// Wall-clock departure time (s from midnight), including deadhead from start depot.
+    /// Depot the vehicle departs from and returns to
+    /// (index into NetworkData::depot_location_indices; Python: tour['depot']).
+    pub depot_idx: usize,
+    /// Wall-clock departure time (s from midnight), including deadhead from the depot.
     pub start: f64,
-    /// Wall-clock return time (s from midnight), including deadhead to end depot.
+    /// Wall-clock return time (s from midnight), including deadhead to the depot.
     pub finish: f64,
     /// Total distance travelled including deadhead legs (m).
     pub distance: f64,
@@ -163,8 +164,8 @@ pub struct SupplyEvent {
     pub vehicle_instance_idx: usize,
     /// Index into NetworkData::vehicle_types.
     pub vehicle_type_idx: usize,
-    /// Index into NetworkData::port_types.
-    pub port_type_idx: usize,
+    /// Index into NetworkData::supply_types.
+    pub supply_type_idx: usize,
     /// Unique port instance identifier within this solution.
     pub port_instance_idx: usize,
     /// Index into NetworkData::depot_location_indices.
@@ -175,9 +176,9 @@ pub struct SupplyEvent {
     pub latest_finish: f64,
     /// Energy to restore (J) — equals the previous tour's energy consumption.
     pub energy: f64,
-    /// Actual scheduled start time (set by _port_assignment).
+    /// Actual scheduled start time (set by assign_ports).
     pub start: f64,
-    /// Actual scheduled finish time (set by _port_assignment).
+    /// Actual scheduled finish time (set by assign_ports).
     pub finish: f64,
 }
 
@@ -186,19 +187,12 @@ pub struct SupplyEvent {
 // -----------------------------------------------------------------------------
 
 /// Objective function variant. Mirrors the Python objective class hierarchy
-/// but as a data enum, enabling zero-cost dispatch in a match expression.
+/// in src_new/optimization/objective.py, but as a data enum, enabling
+/// zero-cost dispatch in a match expression.
+///
+/// Daily_Cost_Detailed (tariff-based) is not supported by the Rust core.
 #[derive(Clone, Debug)]
 pub enum ObjectiveKind {
-    /// Sum of unit_cost for all vehicles and ports (no amortization).
-    /// Mirrors Python's Initial_Cost.
-    InitialCost,
-    /// Daily operational cost: tour_duration × vehicle.operational_cost
-    ///   + energy × port.operational_cost
-    ///   + energy × port.emissions × emissions_cost.
-    /// Mirrors Python's Daily_Cost.
-    DailyCost {
-        emissions_cost: f64,
-    },
     /// NPV of acquisition + annual maintenance + disposal for all assets.
     /// Mirrors Python's Capital_Cost.
     Capital {
@@ -210,15 +204,8 @@ pub enum ObjectiveKind {
         schedules_per_period: f64,
         discount_rate: f64,
     },
-    /// Sum of port.emissions × event.energy over all supply events.
-    /// Mirrors Python's Emissions_Cost.
-    Emissions,
     /// Fraction of the fleet (across all depots) whose vehicle type is in
-    /// `included`. Minimizing this drives the optimizer away from the
-    /// listed vehicle types (e.g. ICEVs). Mirrors Python's
-    /// Minimize_Fleet_Portion — same counting logic as the Fleet_Portion
-    /// constraint, but returned as a cost rather than checked against a
-    /// minimum.
+    /// `included`. Mirrors Python's Minimize_Fleet_Portion.
     FleetPortion {
         included: Vec<usize>,
     },
@@ -237,24 +224,32 @@ pub enum ObjectiveKind {
 }
 
 /// Active constraint configuration for a run.
-/// Mirrors Python's constraint dict (Energy is always active; Fleet_Portion is optional).
-/// Energy feasibility is checked per-tour during vehicle assignment and handled
-/// via tour splitting — it is not stored here.
+///
+/// Mirrors Python's penalty-based constraints (src_new/optimization/constraint.py):
+/// each violated constraint adds its `penalty` to Solution.penalty, and
+/// solutions are ranked in groups of equal penalty (lowest penalty first).
 #[derive(Clone, Debug)]
 pub struct ConstraintConfig {
-    /// Vehicle type indices that count toward the electrification mandate.
-    /// Empty vec means Fleet_Portion constraint is disabled.
+    /// True if a Fleet_Portion constraint is present.
+    pub fleet_portion_active: bool,
+    /// Vehicle type indices that count toward the fleet portion.
     pub fleet_portion_included: Vec<usize>,
     /// Minimum fraction of total fleet that must be of an included type.
     pub fleet_portion_min: f64,
+    /// Penalty added when the fleet portion is below fleet_portion_min.
+    pub fleet_portion_penalty: f64,
     /// Maximum number of ports per depot (indexed by depot_idx).
     /// usize::MAX means no limit (mirrors Python's np.inf default).
     /// Empty vec means Port_Limit constraint is disabled.
     pub port_limits: Vec<usize>,
+    /// Penalty added once per depot whose port count exceeds its limit.
+    pub port_limit_penalty: f64,
     /// Maximum number of vehicles per depot (indexed by depot_idx).
     /// usize::MAX means no limit (mirrors Python's np.inf default).
     /// Empty vec means Lot_Size_Limit constraint is disabled.
     pub lot_size_limits: Vec<usize>,
+    /// Penalty added once per depot whose vehicle count exceeds its limit.
+    pub lot_size_limit_penalty: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -275,6 +270,14 @@ pub struct NetworkData {
     /// Adjacency list for the trip successor graph (from the GTFS trips DiGraph).
     /// trip_adj[i] lists all trip indices that are valid successors of trip i.
     pub trip_adj: Vec<Vec<usize>>,
+    /// Vehicle types allowed to serve each trip (trip node attribute
+    /// 'vehicle_types'; all vehicle types when the attribute is absent).
+    /// Mirrors the item lists of Python's Network.trip_vehicle_types.
+    pub trip_vehicle_types: Vec<Vec<usize>>,
+    /// Supply types available to each trip: the de-duplicated union (in
+    /// order) of the supply types of the trip's allowed vehicle types.
+    /// Mirrors the item lists of Python's Network.trip_supply_types.
+    pub trip_supply_types: Vec<Vec<usize>>,
 
     // --- Location data ---
     /// Flat row-major travel duration matrix (seconds).
@@ -289,23 +292,28 @@ pub struct NetworkData {
 
     // --- Depot configuration ---
     /// Location indices (into the flat location array) that correspond to depots.
-    /// Depot sentinel encoding: any successor value >= n_trips maps to the single
-    /// sentinel slot n_trips, meaning "return to depot" — the actual depot is
-    /// determined by voting on the start_depot / end_depot gene arrays.
+    /// Any successor value >= n_trips is the single "return to depot" sentinel —
+    /// the actual depot is determined by voting on the depot gene array.
     pub depot_location_indices: Vec<usize>,
     pub n_depots: usize,
-    /// Normalised sampling probabilities for depot gene generation.
-    /// Mirrors depot `probability` attribute (default 1.0, then normalised).
+    /// Depot sampling weights (location attribute `probability`, default 1.0).
+    /// Mirrors Python's Network.depot_probabilities. Not normalised —
+    /// weighted sampling normalises internally. Used by mutate() only;
+    /// generate_solution() draws Dirichlet depot weights instead.
     pub depot_probabilities: Vec<f64>,
 
-    // --- Vehicle and port types ---
+    // --- Vehicle and supply types ---
     pub vehicle_types: Vec<VehicleType>,
     pub n_vehicle_types: usize,
-    /// Normalized sampling probabilities for generate_solution equipment selection.
-    /// Mirrors Python's Vehicle_Type.probability attribute (default 1.0, then normalized).
+    /// Vehicle type sampling weights (Vehicle_Type.probability, default 1.0).
+    /// Mirrors Python's Network.vehicle_type_probabilities. Used by mutation.
     pub vt_probabilities: Vec<f64>,
-    pub port_types: Vec<PortType>,
-    pub n_port_types: usize,
+    /// Supply (port) types. Mirrors Python's Network.supply_types.
+    pub supply_types: Vec<PortType>,
+    pub n_supply_types: usize,
+    /// Supply type sampling weights (Port_Type.probability, default 1.0).
+    /// Mirrors Python's Network.supply_type_probabilities. Used by mutation.
+    pub st_probabilities: Vec<f64>,
 
     // --- Objectives and constraints ---
     /// Ordered list of objectives. fitness[i] corresponds to objectives[i].
@@ -314,6 +322,12 @@ pub struct NetworkData {
     /// Used to key fitness dicts in generation history output.
     pub objective_names: Vec<String>,
     pub constraints: ConstraintConfig,
+
+    // --- Solver behaviour ---
+    /// When true, the results of tour voting (depot, vehicle type, supply
+    /// type) are written back to the solution's gene arrays.
+    /// Mirrors Python's Network.lamarckian.
+    pub lamarckian: bool,
 }
 
 impl NetworkData {
@@ -321,84 +335,43 @@ impl NetworkData {
     // Successor encoding helpers
     // -------------------------------------------------------------------------
 
-    /// Returns true if the encoded node is a depot sentinel rather than a trip.
+    /// Returns true if the encoded node is the depot sentinel rather than a trip.
     #[inline]
     pub fn is_depot(&self, node: usize) -> bool {
         node >= self.n_trips
     }
 
-    /// Returns the depot index (0..n_depots) for a depot sentinel node.
-    /// Panics in debug builds if called on a trip node.
+    /// Returns the single depot sentinel node index (always n_trips).
     #[inline]
-    pub fn depot_idx_of(&self, node: usize) -> usize {
-        debug_assert!(self.is_depot(node), "depot_idx_of called on trip node {}", node);
-        node - self.n_trips
+    pub fn depot_sentinel(&self) -> usize {
+        self.n_trips
     }
 
-    /// Returns the single depot sentinel node index (always n_trips).
-    /// The depot_idx argument is ignored — there is now exactly one sentinel value.
+    /// True if `vt_idx` is allowed to serve `trip_idx`.
+    /// Replaces: selected_vehicle_type in trips._node[t].get('vehicle_types', all)
     #[inline]
-    pub fn depot_sentinel(&self, _depot_idx: usize) -> usize {
-        self.n_trips
+    pub fn vehicle_type_allowed(&self, trip_idx: usize, vt_idx: usize) -> bool {
+        self.trip_vehicle_types[trip_idx].contains(&vt_idx)
     }
 
     // -------------------------------------------------------------------------
     // Location lookup helpers (replace NetworkX dict traversal)
     // -------------------------------------------------------------------------
 
-    /// Returns the departure-side location index for any encoded node.
-    /// For trips: the trip's start_location_idx.
-    /// For depot sentinels: the depot's physical location (depots have one location).
-    #[inline]
-    pub fn start_location_of(&self, node: usize) -> usize {
-        if node < self.n_trips {
-            self.trips[node].start_location_idx
-        } else {
-            self.depot_location_indices[node - self.n_trips]
-        }
-    }
-
-    /// Returns the arrival-side location index for any encoded node.
-    /// For trips: the trip's end_location_idx.
-    /// For depot sentinels: the depot's physical location (depots have one location).
-    #[inline]
-    pub fn end_location_of(&self, node: usize) -> usize {
-        if node < self.n_trips {
-            self.trips[node].end_location_idx
-        } else {
-            self.depot_location_indices[node - self.n_trips]
-        }
-    }
-
-    /// Travel duration (s) between any two encoded nodes.
-    /// Uses end_location_of(from_node) → start_location_of(to_node) so that
-    /// deadhead costs correctly reflect a trip's arrival point and the next
-    /// trip's departure point.
+    /// Travel duration (s) between two location indices.
     /// Replaces: locations._adj[s_location][t_location].get('duration', 0)
     #[inline]
-    pub fn duration_between(&self, from_node: usize, to_node: usize) -> f64 {
-        let i = self.end_location_of(from_node);
-        let j = self.start_location_of(to_node);
-        self.duration_matrix[i * self.n_locations + j]
+    pub fn location_duration(&self, from_loc: usize, to_loc: usize) -> f64 {
+        self.duration_matrix[from_loc * self.n_locations + to_loc]
     }
 
-    /// Travel distance (m) between any two encoded nodes.
-    /// Uses end_location_of(from_node) → start_location_of(to_node).
+    /// Travel distance (m) between two location indices.
     /// Replaces: locations._adj[s_location][t_location].get('distance', 0)
     #[inline]
-    pub fn distance_between(&self, from_node: usize, to_node: usize) -> f64 {
-        let i = self.end_location_of(from_node);
-        let j = self.start_location_of(to_node);
-        self.distance_matrix[i * self.n_locations + j]
+    pub fn location_distance(&self, from_loc: usize, to_loc: usize) -> f64 {
+        self.distance_matrix[from_loc * self.n_locations + to_loc]
     }
 }
-
-// Safety: NetworkData contains no interior mutability (no Cell, Mutex, etc.),
-// so sharing a &NetworkData across threads is sound. Rust requires an explicit
-// unsafe impl here because NetworkData contains raw Vecs that Rust cannot
-// automatically verify are Sync in all cases.
-unsafe impl Sync for NetworkData {}
-unsafe impl Send for NetworkData {}
 
 // -----------------------------------------------------------------------------
 // Solution (the GA individual)
@@ -406,46 +379,46 @@ unsafe impl Send for NetworkData {}
 
 /// A single individual in the NSGA-II population.
 ///
-/// Five gene arrays are the search variables:
-///   successors[i]   — what node trip i hands off to (trip idx or single depot sentinel n_trips)
-///   equipment[i]    — which vehicle type serves trip i
-///   supply_type[i]  — which port type services the vehicle after trip i
-///   start_depot[i]  — which depot the vehicle departs from for the tour containing trip i
-///   end_depot[i]    — which depot the vehicle returns to after the tour containing trip i
+/// Four gene arrays are the search variables (mirroring Python's Solution):
+///   successors[i]   — what node trip i hands off to (trip idx or depot sentinel n_trips)
+///   vehicle_type[i] — which vehicle type serves trip i
+///   supply_type[i]  — which supply (port) type services the vehicle after trip i
+///   depot[i]        — which depot the tour containing trip i departs from and returns to
 ///
 /// All other fields are derived state, populated by solve() and evaluate().
 /// Clone is derived so offspring can be produced without unsafe code.
 #[derive(Clone, Debug)]
 pub struct Solution {
-    // --- Genes (the five co-optimized decision variables) ---
+    // --- Genes (the four co-optimized decision variables) ---
 
     /// successors[trip_idx] = successor node index.
-    /// Values < n_trips: another trip. Values >= n_trips: single depot sentinel.
+    /// Values < n_trips: another trip. Values >= n_trips: depot sentinel.
     pub successors: Vec<usize>,
 
-    /// equipment[trip_idx] = index into NetworkData::vehicle_types.
-    pub equipment: Vec<usize>,
+    /// vehicle_type[trip_idx] = index into NetworkData::vehicle_types.
+    pub vehicle_type: Vec<usize>,
 
-    /// supply_type[trip_idx] = index into NetworkData::port_types.
+    /// supply_type[trip_idx] = index into NetworkData::supply_types.
     pub supply_type: Vec<usize>,
 
-    /// start_depot[trip_idx] = index into NetworkData::depot_location_indices.
-    /// Voting within each tour selects the plurality and writes back to all trips.
-    pub start_depot: Vec<usize>,
-
-    /// end_depot[trip_idx] = index into NetworkData::depot_location_indices.
-    /// When same_depot=true, always equals start_depot after voting.
-    pub end_depot: Vec<usize>,
+    /// depot[trip_idx] = index into NetworkData::depot_location_indices.
+    pub depot: Vec<usize>,
 
     // --- Evaluation state ---
 
-    /// True if the energy balance was solvable (no unresolvable tour split).
+    /// False if solve() could not produce any feasible tour (Python:
+    /// Solution.feasible). Infeasible solutions are not evaluated and are
+    /// removed from the population. A solution that only drops some trips
+    /// stays feasible, with an infinite penalty.
     pub feasible: bool,
-    /// True if all constraints are satisfied.
-    pub compliant: bool,
+    /// Sum of the penalties of all violated constraints (Python:
+    /// Solution.penalty). Infinite if any trip had to be dropped.
+    pub penalty: f64,
     /// Objective values in the order defined by NetworkData::objectives.
     pub fitness: Vec<f64>,
     /// Non-dominated front rank (0 = Pareto-optimal front).
+    /// usize::MAX = unranked (infeasible or not yet ranked; Python's initial
+    /// value is sys.maxsize).
     pub rank: usize,
     /// Number of generations this solution has survived.
     pub age: usize,
@@ -456,7 +429,7 @@ pub struct Solution {
     /// Length of inner Vec = number of physical vehicles at that depot.
     pub vehicles: Vec<Vec<usize>>,
 
-    /// ports[depot_idx] = list of port_type indices, one per port instance.
+    /// ports[depot_idx] = list of supply_type indices, one per port instance.
     pub ports: Vec<Vec<usize>>,
 
     /// All scheduled tours for this solution.
@@ -470,28 +443,51 @@ impl Solution {
     /// Allocate a blank Solution with correctly sized gene arrays.
     pub fn new(n_trips: usize, n_depots: usize, n_objectives: usize) -> Self {
         Solution {
-            successors:   vec![0; n_trips],
-            equipment:    vec![0; n_trips],
-            supply_type:  vec![0; n_trips],
-            start_depot:  vec![0; n_trips],
-            end_depot:    vec![0; n_trips],
-            feasible:     true,
-            compliant:    true,
-            fitness:      vec![f64::MAX; n_objectives],
-            rank:         usize::MAX,
-            age:          0,
-            vehicles:     vec![Vec::new(); n_depots],
-            ports:        vec![Vec::new(); n_depots],
-            tours:        Vec::new(),
+            successors:    vec![0; n_trips],
+            vehicle_type:  vec![0; n_trips],
+            supply_type:   vec![0; n_trips],
+            depot:         vec![0; n_trips],
+            feasible:      true,
+            penalty:       0.0,
+            fitness:       vec![f64::MAX; n_objectives],
+            rank:          usize::MAX,
+            age:           0,
+            vehicles:      vec![Vec::new(); n_depots],
+            ports:         vec![Vec::new(); n_depots],
+            tours:         Vec::new(),
             supply_events: Vec::new(),
         }
     }
 
+    /// New, unsolved and unranked solution (age 0) with the same genes.
+    /// Mirrors Python's Solution.empty_copy().
+    pub fn empty_copy(&self) -> Self {
+        let mut copy = Solution::new(
+            self.successors.len(),
+            self.vehicles.len(),
+            self.fitness.len(),
+        );
+        copy.successors.clone_from(&self.successors);
+        copy.vehicle_type.clone_from(&self.vehicle_type);
+        copy.supply_type.clone_from(&self.supply_type);
+        copy.depot.clone_from(&self.depot);
+        copy
+    }
+
+    /// Set rank. Mirrors Python's Solution.update_rank(), without recording
+    /// prior_rank, which nothing reads.
+    pub fn update_rank(&mut self, new_rank: usize) {
+        self.rank = new_rank;
+    }
+
     /// Clear all derived (solved) state before re-running solve().
-    /// Gene arrays (successors, equipment, supply_type, start_depot, end_depot) are preserved.
+    /// Gene arrays (successors, vehicle_type, supply_type, depot) are preserved.
     pub fn clear_solved_state(&mut self) {
         self.feasible = true;
-        self.compliant = true;
+        self.penalty = 0.0;
+        // Existing solutions can be mutated and re-solved; if one becomes
+        // infeasible it must not keep the fitness of its previous genes.
+        self.fitness.fill(f64::MAX);
         for v in &mut self.vehicles {
             v.clear();
         }

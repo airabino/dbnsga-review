@@ -1,31 +1,38 @@
 // =============================================================================
 // network.rs — PyO3-exposed RustNetwork class.
 //
-// RustNetwork is the single object Python interacts with. Construction
+// RustNetwork is the main object Python interacts with. Construction
 // converts Python numpy arrays into the flat Rust NetworkData struct.
-// optimize() (Step 5) will run the full NSGA-II loop entirely in Rust.
+// Initialization and optimization are separate, as in Python's Network:
+// cold_start() / hot_start() build a RustPopulation, and optimize() runs the
+// full NSGA-II loop from it entirely in Rust.
+//
+// Mirrors src_new/optimization/network.py (Network) on the Rust side; the
+// Python-side conversion lives in rust_bridge.py.
 // =============================================================================
 
 use pyo3::prelude::*;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::types::*;
 use crate::solve;
 use crate::evaluate;
 use crate::nsga2;
+use crate::progress::ProgressWriter;
 
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
 /// Python-facing wrapper around the immutable fleet optimization problem.
 ///
-/// Python usage (after Step 3):
+/// Python usage:
 ///   rust_net, index_maps = build_rust_network(network)
 ///   print(rust_net.status())
-///
-/// Python usage (after Step 5):
-///   population, generations = rust_net.optimize(max_iter=300, population_size=150, ...)
+///   initial = rust_net.cold_start(population_size=150, seed=0)   # or hot_start(...)
+///   population, generations = rust_net.optimize(initial, max_iter=300, population_size=150, ...)
 #[pyclass]
 pub struct RustNetwork {
     pub(crate) data: NetworkData,
@@ -37,14 +44,16 @@ impl RustNetwork {
     /// Build a RustNetwork from pre-computed numpy arrays.
     ///
     /// All NetworkX graph data must be pre-extracted on the Python side
-    /// (see src/rust_bridge.py: build_rust_network). This constructor
+    /// (see rust_bridge.py: build_rust_network). This constructor
     /// crosses the PyO3 boundary exactly once and owns all data thereafter.
     ///
     /// Parameters
     /// ----------
     /// Trip attributes (one f64 per trip, indexed by integer trip index):
     ///   trip_starts, trip_finishes, trip_distances, trip_durations,
-    ///   trip_location_indices (i64 — index into location array)
+    ///   trip_start_location_indices, trip_end_location_indices (i64 — index into location array)
+    ///   trip_vehicle_types: list[list[int]] — vehicle type indices allowed per trip
+    ///     (trip node attribute 'vehicle_types'; all types when absent)
     ///
     /// Trip adjacency (parallel edge arrays of i64 trip indices):
     ///   adj_sources, adj_targets
@@ -53,30 +62,38 @@ impl RustNetwork {
     ///   duration_matrix, distance_matrix
     ///
     /// depot_location_indices: list[int] — location indices that are depots
+    /// depot_probabilities: f64 array — depot sampling weights (Network.depot_probabilities)
     ///
     /// Vehicle type parameters (one element per type, all f64 unless noted):
-    ///   vt_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
+    ///   vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
     ///   vt_fixed_costs, vt_unit_costs, vt_annual_costs, vt_disposal_costs,
     ///   vt_service_periods (i64), vt_operational_costs,
-    ///   vt_supply_type_indices: list[list[int]]
+    ///   vt_supply_type_indices: list[list[int]],
+    ///   vt_probabilities (Vehicle_Type.probability)
     ///
-    /// Port type parameters (one element per type, all f64 unless noted):
-    ///   pt_resupply_rates, pt_operating_times, pt_efficiencies,
-    ///   pt_fixed_costs, pt_unit_costs, pt_annual_costs, pt_disposal_costs,
-    ///   pt_service_periods (i64), pt_operational_costs
+    /// Supply type parameters (one element per type, all f64 unless noted):
+    ///   st_resupply_rates, st_operating_times, st_efficiencies,
+    ///   st_fixed_costs, st_unit_costs, st_annual_costs, st_disposal_costs,
+    ///   st_service_periods (i64), st_operational_costs, st_emissions,
+    ///   st_probabilities (Port_Type.probability)
     ///
     /// Objective configuration:
-    ///   objective_kinds: list[str]  — e.g. ["InitialCost", "DailyCost", "FleetPortion", "TotalCost"]
+    ///   objective_kinds: list[str]  — "Capital", "Operational", "FleetPortion", "TotalCost"
     ///   objective_params: list[dict[str, float]]  — per-objective numeric parameters
     ///   objective_included_types: list[list[int]]  — per-objective vehicle type
     ///     indices; only meaningful for "FleetPortion" (empty list otherwise)
     ///   objective_depot_capacity_pricing: list[list[list[(int, float)]]]  — per
     ///     objective, per depot_idx, list of (threshold, price) tiers; only
     ///     meaningful for "TotalCost" (empty lists otherwise)
+    ///   objective_names: list[str]
     ///
-    /// Constraint configuration:
-    ///   fleet_portion_included: list[int]  — vehicle type indices
-    ///   fleet_portion_min: float
+    /// Constraint configuration (penalties are added to Solution.penalty):
+    ///   fleet_portion_active: bool, fleet_portion_included: list[int],
+    ///   fleet_portion_min: float, fleet_portion_penalty: float
+    ///   port_limits: list[int] (per depot), port_limit_penalty: float
+    ///   lot_size_limits: list[int] (per depot), lot_size_limit_penalty: float
+    ///
+    /// lamarckian: bool — write voting results back to the genes (Network.lamarckian)
     #[new]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -87,6 +104,7 @@ impl RustNetwork {
         trip_durations:        PyReadonlyArray1<f64>,
         trip_start_location_indices: PyReadonlyArray1<i64>,
         trip_end_location_indices:   PyReadonlyArray1<i64>,
+        trip_vehicle_types:    Vec<Vec<usize>>,
         // --- Trip adjacency ---
         adj_sources: PyReadonlyArray1<i64>,
         adj_targets: PyReadonlyArray1<i64>,
@@ -97,7 +115,7 @@ impl RustNetwork {
         depot_location_indices: Vec<usize>,
         depot_probabilities:    PyReadonlyArray1<f64>,
         // --- Vehicle type parameters ---
-        vt_capacities:          PyReadonlyArray1<f64>,
+        vt_energy_capacities:   PyReadonlyArray1<f64>,
         vt_resupply_rates:      PyReadonlyArray1<f64>,
         vt_consumptions:        PyReadonlyArray1<f64>,
         vt_emissions:           PyReadonlyArray1<f64>,
@@ -109,27 +127,34 @@ impl RustNetwork {
         vt_operational_costs:   PyReadonlyArray1<f64>,
         vt_supply_type_indices: Vec<Vec<usize>>,
         vt_probabilities:       PyReadonlyArray1<f64>,
-        // --- Port type parameters ---
-        pt_resupply_rates:    PyReadonlyArray1<f64>,
-        pt_operating_times:   PyReadonlyArray1<f64>,
-        pt_efficiencies:      PyReadonlyArray1<f64>,
-        pt_fixed_costs:       PyReadonlyArray1<f64>,
-        pt_unit_costs:        PyReadonlyArray1<f64>,
-        pt_annual_costs:      PyReadonlyArray1<f64>,
-        pt_disposal_costs:    PyReadonlyArray1<f64>,
-        pt_service_periods:   PyReadonlyArray1<i64>,
-        pt_operational_costs: PyReadonlyArray1<f64>,
-        pt_emissions:         PyReadonlyArray1<f64>,
+        // --- Supply type parameters ---
+        st_resupply_rates:    PyReadonlyArray1<f64>,
+        st_operating_times:   PyReadonlyArray1<f64>,
+        st_efficiencies:      PyReadonlyArray1<f64>,
+        st_fixed_costs:       PyReadonlyArray1<f64>,
+        st_unit_costs:        PyReadonlyArray1<f64>,
+        st_annual_costs:      PyReadonlyArray1<f64>,
+        st_disposal_costs:    PyReadonlyArray1<f64>,
+        st_service_periods:   PyReadonlyArray1<i64>,
+        st_operational_costs: PyReadonlyArray1<f64>,
+        st_emissions:         PyReadonlyArray1<f64>,
+        st_probabilities:     PyReadonlyArray1<f64>,
         // --- Objective and constraint configuration ---
         objective_kinds:  Vec<String>,
         objective_params: Vec<HashMap<String, f64>>,
         objective_included_types: Vec<Vec<usize>>,
         objective_depot_capacity_pricing: Vec<Vec<Vec<(usize, f64)>>>,
         objective_names:  Vec<String>,
+        fleet_portion_active:   bool,
         fleet_portion_included: Vec<usize>,
-        fleet_portion_min: f64,
-        port_limits: Vec<usize>,
-        lot_size_limits: Vec<usize>,
+        fleet_portion_min:      f64,
+        fleet_portion_penalty:  f64,
+        port_limits:            Vec<usize>,
+        port_limit_penalty:     f64,
+        lot_size_limits:        Vec<usize>,
+        lot_size_limit_penalty: f64,
+        // --- Solver behaviour ---
+        lamarckian: bool,
     ) -> PyResult<Self> {
 
         // -----------------------------------------------------------------
@@ -143,6 +168,21 @@ impl RustNetwork {
         let end_locs    = trip_end_location_indices.as_slice()?;
 
         let n_trips = starts.len();
+
+        for (name, len) in [
+            ("trip_finishes", finishes.len()),
+            ("trip_distances", dists.len()),
+            ("trip_durations", durs.len()),
+            ("trip_start_location_indices", start_locs.len()),
+            ("trip_end_location_indices", end_locs.len()),
+            ("trip_vehicle_types", trip_vehicle_types.len()),
+        ] {
+            if len != n_trips {
+                return Err(PyValueError::new_err(format!(
+                    "{} has length {}, expected {} (one per trip)", name, len, n_trips
+                )));
+            }
+        }
 
         let trips: Vec<Trip> = (0..n_trips)
             .map(|i| Trip {
@@ -165,6 +205,11 @@ impl RustNetwork {
 
         let mut trip_adj: Vec<Vec<usize>> = vec![Vec::new(); n_trips];
         for (&s, &t) in srcs.iter().zip(tgts.iter()) {
+            if s < 0 || t < 0 || s as usize >= n_trips || t as usize >= n_trips {
+                return Err(PyValueError::new_err(format!(
+                    "trip adjacency edge ({}, {}) is out of range for {} trips", s, t, n_trips
+                )));
+            }
             trip_adj[s as usize].push(t as usize);
         }
 
@@ -176,13 +221,33 @@ impl RustNetwork {
         let duration_matrix_flat = duration_matrix.as_slice()?.to_vec();
         let distance_matrix_flat = distance_matrix.as_slice()?.to_vec();
 
+        // -----------------------------------------------------------------
+        // Depots
+        // -----------------------------------------------------------------
         let n_depots = depot_location_indices.len();
         let depot_probabilities: Vec<f64> = depot_probabilities.as_slice()?.to_vec();
+
+        if n_depots == 0 {
+            return Err(PyValueError::new_err("RustNetwork requires at least one depot."));
+        }
+        if depot_probabilities.len() != n_depots {
+            return Err(PyValueError::new_err(format!(
+                "depot_probabilities has length {}, expected {} (one per depot)",
+                depot_probabilities.len(), n_depots
+            )));
+        }
+        if depot_probabilities.iter().any(|&p| p < 0.0)
+            || depot_probabilities.iter().sum::<f64>() <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "depot_probabilities must be non-negative and not all zero."
+            ));
+        }
 
         // -----------------------------------------------------------------
         // Vehicle types
         // -----------------------------------------------------------------
-        let vc  = vt_capacities.as_slice()?;
+        let vc  = vt_energy_capacities.as_slice()?;
         let vr  = vt_resupply_rates.as_slice()?;
         let vco = vt_consumptions.as_slice()?;
         let ve  = vt_emissions.as_slice()?;
@@ -194,10 +259,27 @@ impl RustNetwork {
         let voc = vt_operational_costs.as_slice()?;
 
         let n_vehicle_types = vc.len();
+        let n_supply_types  = st_resupply_rates.as_slice()?.len();
+
+        if vt_supply_type_indices.len() != n_vehicle_types {
+            return Err(PyValueError::new_err(
+                "vt_supply_type_indices must have one entry per vehicle type."
+            ));
+        }
+        if vt_supply_type_indices.iter().flatten().any(|&s| s >= n_supply_types) {
+            return Err(PyValueError::new_err(
+                "vt_supply_type_indices contains an index out of range of the supply types."
+            ));
+        }
+        if trip_vehicle_types.iter().flatten().any(|&v| v >= n_vehicle_types) {
+            return Err(PyValueError::new_err(
+                "trip_vehicle_types contains an index out of range of the vehicle types."
+            ));
+        }
 
         let vehicle_types: Vec<VehicleType> = (0..n_vehicle_types)
             .map(|i| VehicleType {
-                capacity:             vc[i],
+                energy_capacity:      vc[i],
                 resupply_rate:        vr[i],
                 consumption:          vco[i],
                 emissions:            ve[i],
@@ -214,39 +296,76 @@ impl RustNetwork {
         let vt_probabilities: Vec<f64> = vt_probabilities.as_slice()?.to_vec();
 
         // -----------------------------------------------------------------
-        // Port types
+        // Per-trip available supply types: de-duplicated union (in order)
+        // of the supply types of each trip's allowed vehicle types.
+        // Mirrors Python's Network.trip_supply_types.
         // -----------------------------------------------------------------
-        let pr  = pt_resupply_rates.as_slice()?;
-        let pot = pt_operating_times.as_slice()?;
-        let pe  = pt_efficiencies.as_slice()?;
-        let pfc = pt_fixed_costs.as_slice()?;
-        let puc = pt_unit_costs.as_slice()?;
-        let pac = pt_annual_costs.as_slice()?;
-        let pdc = pt_disposal_costs.as_slice()?;
-        let psp = pt_service_periods.as_slice()?;
-        let poc = pt_operational_costs.as_slice()?;
-        let pem = pt_emissions.as_slice()?;
-
-        let n_port_types = pr.len();
-
-        let port_types: Vec<PortType> = (0..n_port_types)
-            .map(|i| PortType {
-                resupply_rate:    pr[i],
-                operating_time:   pot[i],
-                efficiency:       pe[i],
-                fixed_cost:       pfc[i],
-                unit_cost:        puc[i],
-                annual_cost:      pac[i],
-                disposal_cost:    pdc[i],
-                service_periods:  psp[i] as usize,
-                operational_cost: poc[i],
-                emissions:        pem[i],
+        let trip_supply_types: Vec<Vec<usize>> = trip_vehicle_types.iter()
+            .map(|allowed| {
+                let mut supply: Vec<usize> = Vec::new();
+                for &vt_idx in allowed {
+                    for &st_idx in &vehicle_types[vt_idx].supply_type_indices {
+                        if !supply.contains(&st_idx) {
+                            supply.push(st_idx);
+                        }
+                    }
+                }
+                supply
             })
             .collect();
 
         // -----------------------------------------------------------------
+        // Supply types
+        // -----------------------------------------------------------------
+        let sr  = st_resupply_rates.as_slice()?;
+        let sot = st_operating_times.as_slice()?;
+        let se  = st_efficiencies.as_slice()?;
+        let sfc = st_fixed_costs.as_slice()?;
+        let suc = st_unit_costs.as_slice()?;
+        let sac = st_annual_costs.as_slice()?;
+        let sdc = st_disposal_costs.as_slice()?;
+        let ssp = st_service_periods.as_slice()?;
+        let soc = st_operational_costs.as_slice()?;
+        let sem = st_emissions.as_slice()?;
+
+        let supply_types: Vec<PortType> = (0..n_supply_types)
+            .map(|i| PortType {
+                resupply_rate:    sr[i],
+                operating_time:   sot[i],
+                efficiency:       se[i],
+                fixed_cost:       sfc[i],
+                unit_cost:        suc[i],
+                annual_cost:      sac[i],
+                disposal_cost:    sdc[i],
+                service_periods:  ssp[i] as usize,
+                operational_cost: soc[i],
+                emissions:        sem[i],
+            })
+            .collect();
+
+        let st_probabilities: Vec<f64> = st_probabilities.as_slice()?.to_vec();
+
+        if vt_probabilities.len() != n_vehicle_types || st_probabilities.len() != n_supply_types {
+            return Err(PyValueError::new_err(
+                "vt_probabilities / st_probabilities must have one entry per vehicle / supply type."
+            ));
+        }
+
+        // -----------------------------------------------------------------
         // Objectives
         // -----------------------------------------------------------------
+        let n_objectives = objective_kinds.len();
+        if objective_params.len() != n_objectives
+            || objective_included_types.len() != n_objectives
+            || objective_depot_capacity_pricing.len() != n_objectives
+            || objective_names.len() != n_objectives
+        {
+            return Err(PyValueError::new_err(
+                "objective_kinds, objective_params, objective_included_types, \
+                 objective_depot_capacity_pricing and objective_names must have equal lengths."
+            ));
+        }
+
         let objectives: Vec<ObjectiveKind> = objective_kinds
             .iter()
             .zip(objective_params.iter())
@@ -258,7 +377,7 @@ impl RustNetwork {
             .collect::<PyResult<Vec<_>>>()?;
 
         if objectives.is_empty() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+            return Err(PyValueError::new_err(
                 "RustNetwork requires at least one objective; got an empty objective_kinds list."
             ));
         }
@@ -266,11 +385,23 @@ impl RustNetwork {
         // -----------------------------------------------------------------
         // Constraints
         // -----------------------------------------------------------------
+        if (!port_limits.is_empty() && port_limits.len() != n_depots)
+            || (!lot_size_limits.is_empty() && lot_size_limits.len() != n_depots)
+        {
+            return Err(PyValueError::new_err(
+                "port_limits / lot_size_limits must be empty or have one entry per depot."
+            ));
+        }
+
         let constraints = ConstraintConfig {
+            fleet_portion_active,
             fleet_portion_included,
             fleet_portion_min,
+            fleet_portion_penalty,
             port_limits,
+            port_limit_penalty,
             lot_size_limits,
+            lot_size_limit_penalty,
         };
 
         // -----------------------------------------------------------------
@@ -280,6 +411,8 @@ impl RustNetwork {
             trips,
             n_trips,
             trip_adj,
+            trip_vehicle_types,
+            trip_supply_types,
             duration_matrix: duration_matrix_flat,
             distance_matrix: distance_matrix_flat,
             n_locations,
@@ -289,11 +422,13 @@ impl RustNetwork {
             vehicle_types,
             n_vehicle_types,
             vt_probabilities,
-            port_types,
-            n_port_types,
+            supply_types,
+            n_supply_types,
+            st_probabilities,
             objectives,
             objective_names,
             constraints,
+            lamarckian,
         };
 
         Ok(RustNetwork { data })
@@ -303,44 +438,45 @@ impl RustNetwork {
     // Introspection helpers (used for verification after construction)
     // -----------------------------------------------------------------
 
-    pub fn n_trips(&self) -> usize        { self.data.n_trips }
-    pub fn n_locations(&self) -> usize    { self.data.n_locations }
-    pub fn n_vehicle_types(&self) -> usize { self.data.n_vehicle_types }
-    pub fn n_port_types(&self) -> usize   { self.data.n_port_types }
-    pub fn n_depots(&self) -> usize       { self.data.n_depots }
-    pub fn n_objectives(&self) -> usize   { self.data.objectives.len() }
+    pub fn n_trips(&self) -> usize          { self.data.n_trips }
+    pub fn n_locations(&self) -> usize      { self.data.n_locations }
+    pub fn n_vehicle_types(&self) -> usize  { self.data.n_vehicle_types }
+    pub fn n_supply_types(&self) -> usize   { self.data.n_supply_types }
+    pub fn n_depots(&self) -> usize         { self.data.n_depots }
+    pub fn n_objectives(&self) -> usize     { self.data.objectives.len() }
+    /// Number of active constraints (at most one of each kind).
+    pub fn n_constraints(&self) -> usize {
+        let constraints = &self.data.constraints;
+        usize::from(constraints.fleet_portion_active)
+            + usize::from(!constraints.port_limits.is_empty())
+            + usize::from(!constraints.lot_size_limits.is_empty())
+    }
+    pub fn lamarckian(&self) -> bool        { self.data.lamarckian }
 
     pub fn status(&self) -> String {
         format!(
             "fleet_opt_core.RustNetwork: {} trips | {} locations | {} depots | \
-             {} vehicle types | {} port types | {} objectives",
+             {} vehicle types | {} supply types | {} objectives | \
+             {} constraints | lamarckian={}",
             self.data.n_trips,
             self.data.n_locations,
             self.data.n_depots,
             self.data.n_vehicle_types,
-            self.data.n_port_types,
+            self.data.n_supply_types,
             self.data.objectives.len(),
+            self.n_constraints(),
+            self.data.lamarckian,
         )
-    }
-
-    /// Lookup using the successor encoding (trip node or depot sentinel).
-    /// Values < n_trips are trip indices; values >= n_trips are depot sentinels.
-    pub fn duration_between(&self, from_node: usize, to_node: usize) -> f64 {
-        self.data.duration_between(from_node, to_node)
-    }
-
-    pub fn distance_between(&self, from_node: usize, to_node: usize) -> f64 {
-        self.data.distance_between(from_node, to_node)
     }
 
     /// Lookup using raw location indices (0..n_locations). Used for
     /// cross-validation against Python's locations._adj matrix.
     pub fn location_duration(&self, from_loc: usize, to_loc: usize) -> f64 {
-        self.data.duration_matrix[from_loc * self.data.n_locations + to_loc]
+        self.data.location_duration(from_loc, to_loc)
     }
 
     pub fn location_distance(&self, from_loc: usize, to_loc: usize) -> f64 {
-        self.data.distance_matrix[from_loc * self.data.n_locations + to_loc]
+        self.data.location_distance(from_loc, to_loc)
     }
 
     /// Return the valid successor trip indices for a given trip index.
@@ -348,134 +484,325 @@ impl RustNetwork {
         self.data.trip_adj[trip_idx].clone()
     }
 
+    /// Return the vehicle type indices allowed for a given trip index.
+    pub fn trip_vehicle_types(&self, trip_idx: usize) -> Vec<usize> {
+        self.data.trip_vehicle_types[trip_idx].clone()
+    }
+
+    /// Return the supply type indices available to a given trip index.
+    pub fn trip_supply_types(&self, trip_idx: usize) -> Vec<usize> {
+        self.data.trip_supply_types[trip_idx].clone()
+    }
+
     // -----------------------------------------------------------------
-    // solve_solution() — Step 4 cross-validation helper.
+    // solve_solution() — cross-validation helper.
     //
-    // Accepts three flat gene arrays (one entry per trip, integer indices),
-    // runs the full six-stage solve pipeline, and returns a dict with the
-    // solved state for comparison against Python's Solution.solve().
+    // Accepts the four flat gene arrays (one entry per trip, integer
+    // indices), runs the full solve pipeline and evaluation, and returns a
+    // dict with the solved state for comparison against Python's
+    // Solution.solve() / evaluate().
     //
     // Parameters
     // ----------
-    // successors  : list[int]  — successor node per trip (trip idx or depot sentinel)
-    // equipment   : list[int]  — vehicle type index per trip
-    // supply_type : list[int]  — port type index per trip
+    // successors   : list[int]  — successor node per trip (trip idx, or >= n_trips for depot)
+    // vehicle_type : list[int]  — vehicle type index per trip
+    // supply_type  : list[int]  — supply type index per trip
+    // depot        : list[int]  — depot index per trip
     //
     // Returns
     // -------
     // dict with keys:
     //   feasible       : bool
-    //   compliant      : bool
+    //   penalty        : float
     //   fitness        : list[float]
     //   n_tours        : int
     //   n_supply_events: int
     //   n_vehicles     : list[int]  — vehicle count per depot
     //   n_ports        : list[int]  — port count per depot
-    //   tour_starts    : list[float]
-    //   tour_finishes  : list[float]
-    //   tour_distances : list[float]
-    //   tour_energies  : list[float]
+    //   tour_trips     : list[list[int]]
+    //   tour_depots, tour_vehicle_types, tour_supply_types : list[int]
+    //   tour_starts, tour_finishes, tour_distances, tour_energies : list[float]
+    //   vehicle_type, supply_type, depot : list[int] — genes after solving
+    //     (differ from the input only when lamarckian)
     // -----------------------------------------------------------------
     pub fn solve_solution(
         &self,
-        successors:  Vec<usize>,
-        equipment:   Vec<usize>,
-        supply_type: Vec<usize>,
+        py:           Python<'_>,
+        successors:   Vec<usize>,
+        vehicle_type: Vec<usize>,
+        supply_type:  Vec<usize>,
+        depot:        Vec<usize>,
     ) -> PyResult<HashMap<String, PyObject>> {
         let data = &self.data;
 
-        let mut sol = Solution::new(
-            data.n_trips,
-            data.n_depots,
-            data.objectives.len(),
-        );
-        sol.successors  = successors;
-        sol.equipment   = equipment;
-        sol.supply_type = supply_type;
+        let mut genes: HashMap<String, Vec<usize>> = HashMap::new();
+        genes.insert("successors".into(),   successors);
+        genes.insert("vehicle_type".into(), vehicle_type);
+        genes.insert("supply_type".into(),  supply_type);
+        genes.insert("depot".into(),        depot);
 
-        // same_depot=true mirrors Python's single-depot behaviour for cross-validation.
-        solve::solve(data, &mut sol, true);
-        evaluate::evaluate(data, &mut sol);
+        let mut sol = solution_from_genes(data, &genes)?;
 
-        Python::with_gil(|py| {
-            let mut out: HashMap<String, PyObject> = HashMap::new();
+        solve::solve(data, &mut sol);
+        if sol.feasible {
+            evaluate::evaluate(data, &mut sol);
+        }
 
-            out.insert("feasible".into(),        sol.feasible.to_object(py));
-            out.insert("compliant".into(),       sol.compliant.to_object(py));
-            out.insert("fitness".into(),         sol.fitness.clone().to_object(py));
-            out.insert("n_tours".into(),         sol.tours.len().to_object(py));
-            out.insert("n_supply_events".into(), sol.supply_events.len().to_object(py));
+        let mut out: HashMap<String, PyObject> = HashMap::new();
 
-            let n_vehicles: Vec<usize> = sol.vehicles.iter().map(|v| v.len()).collect();
-            let n_ports:    Vec<usize> = sol.ports.iter().map(|p| p.len()).collect();
-            out.insert("n_vehicles".into(), n_vehicles.to_object(py));
-            out.insert("n_ports".into(),    n_ports.to_object(py));
+        out.insert("feasible".into(),        sol.feasible.to_object(py));
+        out.insert("penalty".into(),         sol.penalty.to_object(py));
+        out.insert("fitness".into(),         sol.fitness.to_object(py));
+        out.insert("n_tours".into(),         sol.tours.len().to_object(py));
+        out.insert("n_supply_events".into(), sol.supply_events.len().to_object(py));
 
-            let tour_starts:    Vec<f64> = sol.tours.iter().map(|t| t.start).collect();
-            let tour_finishes:  Vec<f64> = sol.tours.iter().map(|t| t.finish).collect();
-            let tour_distances: Vec<f64> = sol.tours.iter().map(|t| t.distance).collect();
-            let tour_energies:  Vec<f64> = sol.tours.iter().map(|t| t.energy).collect();
+        let n_vehicles: Vec<usize> = sol.vehicles.iter().map(|v| v.len()).collect();
+        let n_ports:    Vec<usize> = sol.ports.iter().map(|p| p.len()).collect();
+        out.insert("n_vehicles".into(), n_vehicles.to_object(py));
+        out.insert("n_ports".into(),    n_ports.to_object(py));
 
-            out.insert("tour_starts".into(),    tour_starts.to_object(py));
-            out.insert("tour_finishes".into(),  tour_finishes.to_object(py));
-            out.insert("tour_distances".into(), tour_distances.to_object(py));
-            out.insert("tour_energies".into(),  tour_energies.to_object(py));
+        let tour_trips:         Vec<Vec<usize>> = sol.tours.iter().map(|t| t.trips.clone()).collect();
+        let tour_depots:        Vec<usize> = sol.tours.iter().map(|t| t.depot_idx).collect();
+        let tour_vehicle_types: Vec<usize> = sol.tours.iter().map(|t| t.vehicle_type_idx).collect();
+        let tour_supply_types:  Vec<usize> = sol.tours.iter().map(|t| t.supply_type_idx).collect();
+        let tour_starts:        Vec<f64>   = sol.tours.iter().map(|t| t.start).collect();
+        let tour_finishes:      Vec<f64>   = sol.tours.iter().map(|t| t.finish).collect();
+        let tour_distances:     Vec<f64>   = sol.tours.iter().map(|t| t.distance).collect();
+        let tour_energies:      Vec<f64>   = sol.tours.iter().map(|t| t.energy).collect();
 
-            Ok(out)
-        })
+        out.insert("tour_trips".into(),         tour_trips.to_object(py));
+        out.insert("tour_depots".into(),        tour_depots.to_object(py));
+        out.insert("tour_vehicle_types".into(), tour_vehicle_types.to_object(py));
+        out.insert("tour_supply_types".into(),  tour_supply_types.to_object(py));
+        out.insert("tour_starts".into(),        tour_starts.to_object(py));
+        out.insert("tour_finishes".into(),      tour_finishes.to_object(py));
+        out.insert("tour_distances".into(),     tour_distances.to_object(py));
+        out.insert("tour_energies".into(),      tour_energies.to_object(py));
+
+        out.insert("vehicle_type".into(), sol.vehicle_type.to_object(py));
+        out.insert("supply_type".into(),  sol.supply_type.to_object(py));
+        out.insert("depot".into(),        sol.depot.to_object(py));
+
+        Ok(out)
     }
 
     // -----------------------------------------------------------------
-    // optimize() — full NSGA-II loop.
+    // cold_start() — randomly generate an initial population.
+    // Mirrors Python's Network.cold_start().
     //
     // Parameters
     // ----------
-    // max_iter              : int   — number of generations
-    // population_size       : int   — individuals per generation
-    // mutation_probability  : float — per-gene mutation rate
-    // crossover_probability : float — per-gene crossover rate
-    // seed                  : int   — RNG seed (u64)
+    // population_size     : int   — number of solutions (an odd value is
+    //                               rounded up to the next even one)
+    // seed                : int   — RNG seed (u64)
+    // greedy              : bool  — greedy successor generation (each trip
+    //                               takes the earliest-starting available
+    //                               successor); default True. False gives
+    //                               uniformly random successors.
+    // dirichlet_alpha_min : float — lower bound of the log-uniform draw of the
+    //                               Dirichlet concentration for vehicle type,
+    //                               supply type and depot weights (default 0.05)
+    // dirichlet_alpha_max : float — upper bound (default 0.5);
+    //                               requires 0 < min <= max
+    // disable_pb          : bool  — hide the progress bar
+    //
+    // Returns
+    // -------
+    // RustPopulation — pass to optimize(). The solutions are not solved or
+    // evaluated until optimize() runs.
+    // -----------------------------------------------------------------
+    #[pyo3(signature = (
+        population_size,
+        seed,
+        greedy=true,
+        dirichlet_alpha_min=0.05,
+        dirichlet_alpha_max=0.5,
+        disable_pb=false
+    ))]
+    pub fn cold_start(
+        &self,
+        py:                  Python<'_>,
+        population_size:     usize,
+        seed:                u64,
+        greedy:              bool,
+        dirichlet_alpha_min: f64,
+        dirichlet_alpha_max: f64,
+        disable_pb:          bool,
+    ) -> PyResult<RustPopulation> {
+        let data = &self.data;
+
+        if !(dirichlet_alpha_min.is_finite() && dirichlet_alpha_min > 0.0
+            && dirichlet_alpha_max.is_finite() && dirichlet_alpha_max >= dirichlet_alpha_min)
+        {
+            return Err(PyValueError::new_err(format!(
+                "Dirichlet alpha bounds must satisfy 0 < min <= max < inf \
+                 (got dirichlet_alpha_min={}, dirichlet_alpha_max={}).",
+                dirichlet_alpha_min, dirichlet_alpha_max
+            )));
+        }
+
+        let population_size = round_up_to_even(population_size);
+
+        let solutions = py.allow_threads(move || {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            nsga2::cold_start(
+                data,
+                population_size,
+                greedy,
+                dirichlet_alpha_min,
+                dirichlet_alpha_max,
+                disable_pb,
+                &mut rng,
+            )
+        });
+
+        Ok(RustPopulation::new(data, solutions))
+    }
+
+    // -----------------------------------------------------------------
+    // hot_start() — rebuild a population from gene data.
+    // Mirrors Python's Network.hot_start().
+    //
+    // Parameters
+    // ----------
+    // data : list[dict] — one mapping per solution with integer-indexed
+    //     gene lists successors, vehicle_type, supply_type, depot (one entry
+    //     per trip; successors >= n_trips mean the depot). Other keys are
+    //     ignored, so the population returned by optimize() can be passed
+    //     straight back in. For name-keyed dicts in the format of
+    //     rust_bridge.rust_pop_to_python_format(), use rust_bridge.hot_start(),
+    //     which converts them first.
+    //
+    // Returns
+    // -------
+    // RustPopulation — pass to optimize().
+    // -----------------------------------------------------------------
+    pub fn hot_start(&self, data: Vec<Bound<'_, PyAny>>) -> PyResult<RustPopulation> {
+        let solutions = data.iter()
+            .map(|item| {
+                let genes = genes_from_mapping(item)?;
+                solution_from_genes(&self.data, &genes)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+
+        Ok(RustPopulation::new(&self.data, solutions))
+    }
+
+    // -----------------------------------------------------------------
+    // optimize() — full NSGA-II loop from a given initial population.
+    // Mirrors Python's Network.optimize(population=...).
+    //
+    // Parameters
+    // ----------
+    // population              : RustPopulation — from cold_start() or
+    //                           hot_start() on this network (not modified)
+    // max_iter                : int   — number of generations
+    // population_size         : int   — individuals per generation (an odd
+    //                                   value is rounded up to the next even one)
+    // mutation_probability    : float — per-gene mutation rate (0 disables mutation)
+    // crossover_probability   : float — per-gene crossover rate
+    // seed                    : int   — RNG seed (u64)
+    // improvement_threshold   : float — early-stop threshold: the hypervolume of the
+    //                                   first front (rank 0) must exceed the best so
+    //                                   far by more than this fraction of it (default
+    //                                   0; 0.01 = 1%). With a single objective the
+    //                                   measure is the negated mean fitness instead.
+    // retries                 : int   — consecutive generations allowed without
+    //                                   that improvement
+    // min_iter                : int   — generations before early stopping applies
+    // store                   : bool  — record per-generation statistics
+    // store_interval          : int   — record every n-th generation
+    // disable_pb              : bool  — hide the progress bar
+    // preserve_pareto         : bool  — keep the current first front (rank 0) and mutate
+    //                                   copies of all existing solutions (default
+    //                                   True). False mutates them in place.
+    // progress_path           : str, optional — file to record each generation in for
+    //                                   the progress tracker (see progress.rs), replacing
+    //                                   any existing file. rust_bridge.optimize() passes
+    //                                   this and shows the display.
     //
     // Returns
     // -------
     // tuple of:
-    //   population : list[dict] — one dict per individual in the final population
+    //   population : list[dict] — one dict per individual in the final population:
+    //       successors, vehicle_type, supply_type, depot : list[int]
+    //       fitness : list[float], penalty : float, feasible : bool,
+    //       rank : int, age : int
     //   generations: dict[int, dict[int, dict]] — per-generation statistics
     //     keyed by generation number (0 = initial), each value is a dict
     //     keyed by individual index, each value has:
     //       rank      : int
     //       age       : int
     //       fitness   : dict[str, float]  — objective name → value
-    //       compliant : bool
+    //       penalty   : float
+    //       feasible  : bool
     // -----------------------------------------------------------------
-    #[pyo3(signature = (max_iter, population_size, mutation_probability, crossover_probability, seed, survival_threshold=0, retries=0, initial_population_size=0, corner_depth=0, min_iter=0, same_depot=true, store_interval=1))]
+    #[pyo3(signature = (
+        population,
+        max_iter,
+        population_size,
+        mutation_probability,
+        crossover_probability,
+        seed,
+        improvement_threshold=0.0,
+        retries=0,
+        min_iter=0,
+        store=true,
+        store_interval=1,
+        disable_pb=false,
+        preserve_pareto=true,
+        progress_path=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn optimize(
         &self,
-        py:                    Python<'_>,
-        max_iter:              usize,
-        population_size:       usize,
-        mutation_probability:  f64,
-        crossover_probability: f64,
-        seed:                  u64,
-        survival_threshold:    usize,
-        retries:               usize,
-        initial_population_size: usize,
-        corner_depth:          usize,
-        min_iter:              usize,
-        same_depot:            bool,
-        store_interval:        usize,
+        py:                      Python<'_>,
+        population:              PyRef<'_, RustPopulation>,
+        max_iter:                usize,
+        population_size:         usize,
+        mutation_probability:    f64,
+        crossover_probability:   f64,
+        seed:                    u64,
+        improvement_threshold:   f64,
+        retries:                 usize,
+        min_iter:                usize,
+        store:                   bool,
+        store_interval:          usize,
+        disable_pb:              bool,
+        preserve_pareto:         bool,
+        progress_path:           Option<PathBuf>,
     ) -> PyResult<(Vec<HashMap<String, PyObject>>, HashMap<usize, HashMap<usize, HashMap<String, PyObject>>>)> {
         let data = &self.data;
 
-        let init_size = if initial_population_size == 0 {
-            population_size
-        } else {
-            initial_population_size
+        population.check_compatible(data)?;
+        if population.solutions.is_empty() {
+            return Err(PyValueError::new_err(
+                "The initial population is empty (cold_start with population_size > 0, \
+                 or hot_start with at least one solution)."
+            ));
+        }
+
+        // The optimizer works on its own copy, so the same RustPopulation can
+        // seed several runs.
+        let initial_population: Vec<Solution> = population.solutions.clone();
+        drop(population);
+
+        // Parents are crossed in pairs, so the population size must be even:
+        // an odd size is rounded up by one.
+        let population_size = round_up_to_even(population_size);
+
+        let progress = match progress_path {
+            Some(path) => Some(ProgressWriter::create(&path).map_err(|error| {
+                PyOSError::new_err(format!(
+                    "Cannot create progress file {}: {}", path.display(), error
+                ))
+            })?),
+            None => None,
         };
 
         // Release the GIL for the duration of the optimization so Jupyter's
         // internal Python threads (heartbeat, IOPub) can run while Rust works.
-        let result = py.allow_threads(|| {
+        let result = py.allow_threads(move || {
             let mut rng = SmallRng::seed_from_u64(seed);
             let pool = rayon::ThreadPoolBuilder::new()
                 .build()
@@ -483,76 +810,215 @@ impl RustNetwork {
             pool.install(|| {
                 nsga2::optimize(
                     data,
+                    initial_population,
                     max_iter,
                     min_iter,
-                    init_size,
                     population_size,
                     mutation_probability,
                     crossover_probability,
-                    survival_threshold,
+                    preserve_pareto,
+                    improvement_threshold,
                     retries,
-                    corner_depth,
-                    same_depot,
+                    store,
                     store_interval,
+                    disable_pb,
+                    progress,
                     &mut rng,
                 )
             })
         });
 
-        Python::with_gil(|py| {
-            // --- Serialize final population ---
-            let py_population: Vec<HashMap<String, PyObject>> = result.population.into_iter().map(|sol| {
-                let mut d: HashMap<String, PyObject> = HashMap::new();
-                d.insert("successors".into(),   sol.successors.to_object(py));
-                d.insert("equipment".into(),    sol.equipment.to_object(py));
-                d.insert("supply_type".into(),  sol.supply_type.to_object(py));
-                d.insert("start_depot".into(),  sol.start_depot.to_object(py));
-                d.insert("end_depot".into(),    sol.end_depot.to_object(py));
-                d.insert("fitness".into(),      sol.fitness.to_object(py));
-                d.insert("rank".into(),         sol.rank.to_object(py));
-                d.insert("age".into(),          sol.age.to_object(py));
-                d.insert("feasible".into(),     sol.feasible.to_object(py));
-                d.insert("compliant".into(),    sol.compliant.to_object(py));
-                d
-            }).collect();
+        // Infeasible solutions (no feasible tour at all) are removed, which can
+        // leave nothing.
+        if result.population.is_empty() {
+            return Err(PyValueError::new_err(
+                "No solution has any feasible tour."
+            ));
+        }
 
-            // --- Serialize generation history ---
-            // Mirrors Python: generations = {gen_idx: {sol_idx: {rank, age, fitness, compliant}}}
-            // fitness is keyed by objective name (e.g. "Capital Cost") matching Python's Solution.statistics()
-            let obj_names = &data.objective_names;
+        // --- Serialize final population ---
+        let py_population: Vec<HashMap<String, PyObject>> = result.population.into_iter().map(|sol| {
+            let mut d: HashMap<String, PyObject> = HashMap::new();
+            d.insert("successors".into(),   sol.successors.to_object(py));
+            d.insert("vehicle_type".into(), sol.vehicle_type.to_object(py));
+            d.insert("supply_type".into(),  sol.supply_type.to_object(py));
+            d.insert("depot".into(),        sol.depot.to_object(py));
+            d.insert("fitness".into(),      sol.fitness.to_object(py));
+            d.insert("penalty".into(),      sol.penalty.to_object(py));
+            d.insert("rank".into(),         rank_to_object(py, sol.rank));
+            d.insert("age".into(),          sol.age.to_object(py));
+            d.insert("feasible".into(),     sol.feasible.to_object(py));
+            d
+        }).collect();
 
-            let mut py_generations: HashMap<usize, HashMap<usize, HashMap<String, PyObject>>> = HashMap::new();
+        // --- Serialize generation history ---
+        // Mirrors Python: generations = {gen_idx: {sol_idx: {rank, age, fitness, penalty}}}
+        // fitness is keyed by objective name (e.g. "Capital Cost") matching Python's Solution.statistics()
+        let obj_names = &data.objective_names;
 
-            for (gen_idx, gen_stats) in result.generation_stats.iter().enumerate() {
-                let mut gen_dict: HashMap<usize, HashMap<String, PyObject>> = HashMap::new();
+        let mut py_generations: HashMap<usize, HashMap<usize, HashMap<String, PyObject>>> = HashMap::new();
 
-                for (sol_idx, sol_stats) in gen_stats.stats.iter().enumerate() {
-                    let mut sol_dict: HashMap<String, PyObject> = HashMap::new();
-                    sol_dict.insert("rank".into(),      sol_stats.rank.to_object(py));
-                    sol_dict.insert("age".into(),       sol_stats.age.to_object(py));
-                    sol_dict.insert("compliant".into(), sol_stats.compliant.to_object(py));
+        for gen_stats in &result.generation_stats {
+            let mut gen_dict: HashMap<usize, HashMap<String, PyObject>> = HashMap::new();
 
-                    // Build named fitness dict: {"Capital Cost": 98.5e6, ...}
-                    let mut fitness_dict: HashMap<String, f64> = HashMap::new();
-                    for (i, val) in sol_stats.fitness.iter().enumerate() {
-                        let name = if i < obj_names.len() {
-                            obj_names[i].clone()
-                        } else {
-                            format!("objective_{}", i)
-                        };
-                        fitness_dict.insert(name, *val);
-                    }
-                    sol_dict.insert("fitness".into(), fitness_dict.to_object(py));
+            for (sol_idx, sol_stats) in gen_stats.stats.iter().enumerate() {
+                let mut sol_dict: HashMap<String, PyObject> = HashMap::new();
+                sol_dict.insert("rank".into(),     rank_to_object(py, sol_stats.rank));
+                sol_dict.insert("age".into(),      sol_stats.age.to_object(py));
+                sol_dict.insert("penalty".into(),  sol_stats.penalty.to_object(py));
+                sol_dict.insert("feasible".into(), sol_stats.feasible.to_object(py));
 
-                    gen_dict.insert(sol_idx, sol_dict);
+                // Build named fitness dict: {"Capital Cost": 98.5e6, ...}
+                let mut fitness_dict: HashMap<String, f64> = HashMap::new();
+                for (i, val) in sol_stats.fitness.iter().enumerate() {
+                    let name = if i < obj_names.len() {
+                        obj_names[i].clone()
+                    } else {
+                        format!("objective_{}", i)
+                    };
+                    fitness_dict.insert(name, *val);
                 }
+                sol_dict.insert("fitness".into(), fitness_dict.to_object(py));
 
-                py_generations.insert(gen_idx, gen_dict);
+                gen_dict.insert(sol_idx, sol_dict);
             }
 
-            Ok((py_population, py_generations))
-        })
+            py_generations.insert(gen_stats.generation, gen_dict);
+        }
+
+        Ok((py_population, py_generations))
     }
+}
+
+// -----------------------------------------------------------------------------
+// RustPopulation — an initial population held on the Rust side
+// -----------------------------------------------------------------------------
+
+/// A population of (unsolved) solutions returned by RustNetwork.cold_start()
+/// or RustNetwork.hot_start() and consumed by RustNetwork.optimize().
+/// Keeping it in Rust avoids converting the genes to Python and back between
+/// initialization and optimization. Plays the role of the list of Solution
+/// objects passed between Python's Network.cold_start/hot_start and optimize.
+#[pyclass]
+pub struct RustPopulation {
+    pub(crate) solutions: Vec<Solution>,
+    /// (n_trips, n_vehicle_types, n_supply_types, n_depots) of the network
+    /// that built the population, checked again by optimize().
+    shape: (usize, usize, usize, usize),
+}
+
+impl RustPopulation {
+    fn new(data: &NetworkData, solutions: Vec<Solution>) -> Self {
+        RustPopulation { solutions, shape: network_shape(data) }
+    }
+
+    /// Reject a population built by a network of a different size, whose
+    /// gene indices could be out of range for this one.
+    fn check_compatible(&self, data: &NetworkData) -> PyResult<()> {
+        if self.shape != network_shape(data) {
+            return Err(PyValueError::new_err(format!(
+                "This population was built for a different network \
+                 (trips, vehicle types, supply types, depots = {:?}; this network has {:?}).",
+                self.shape, network_shape(data)
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl RustPopulation {
+    fn __len__(&self) -> usize {
+        self.solutions.len()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("fleet_opt_core.RustPopulation: {} solutions", self.solutions.len())
+    }
+
+    /// The genes of each solution as integer-indexed lists (keys successors,
+    /// vehicle_type, supply_type, depot) — the format hot_start() accepts.
+    fn to_list(&self, py: Python<'_>) -> Vec<HashMap<String, PyObject>> {
+        self.solutions.iter().map(|sol| {
+            let mut d: HashMap<String, PyObject> = HashMap::new();
+            d.insert("successors".into(),   sol.successors.to_object(py));
+            d.insert("vehicle_type".into(), sol.vehicle_type.to_object(py));
+            d.insert("supply_type".into(),  sol.supply_type.to_object(py));
+            d.insert("depot".into(),        sol.depot.to_object(py));
+            d
+        }).collect()
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+fn network_shape(data: &NetworkData) -> (usize, usize, usize, usize) {
+    (data.n_trips, data.n_vehicle_types, data.n_supply_types, data.n_depots)
+}
+
+/// Parents are crossed in pairs, so population sizes are made even (as in
+/// Python's cold_start and optimize).
+fn round_up_to_even(n: usize) -> usize {
+    if n % 2 == 1 { n + 1 } else { n }
+}
+
+/// Read the four gene lists from a Python mapping (dict) for hot_start().
+/// Other keys are ignored.
+fn genes_from_mapping(item: &Bound<'_, PyAny>) -> PyResult<HashMap<String, Vec<usize>>> {
+    let mut genes: HashMap<String, Vec<usize>> = HashMap::new();
+    for key in ["successors", "vehicle_type", "supply_type", "depot"] {
+        let value = item.get_item(key).map_err(|_| {
+            PyValueError::new_err(format!("solution data is missing '{}'", key))
+        })?;
+        let values: Vec<usize> = value.extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "'{}' must be a list of non-negative integer indices", key
+            ))
+        })?;
+        genes.insert(key.to_string(), values);
+    }
+    Ok(genes)
+}
+
+/// Unranked solutions are reported to Python as None.
+fn rank_to_object(py: Python<'_>, rank: usize) -> PyObject {
+    if rank == usize::MAX {
+        py.None()
+    } else {
+        rank.to_object(py)
+    }
+}
+
+/// Build a Solution from a dict of gene arrays (keys: successors,
+/// vehicle_type, supply_type, depot), validating lengths and index ranges.
+fn solution_from_genes(data: &NetworkData, genes: &HashMap<String, Vec<usize>>) -> PyResult<Solution> {
+    let get = |key: &str, upper: Option<usize>| -> PyResult<Vec<usize>> {
+        let values = genes.get(key).ok_or_else(|| {
+            PyValueError::new_err(format!("solution genes are missing '{}'", key))
+        })?;
+        if values.len() != data.n_trips {
+            return Err(PyValueError::new_err(format!(
+                "'{}' has length {}, expected {} (one per trip)", key, values.len(), data.n_trips
+            )));
+        }
+        if let Some(upper) = upper {
+            if let Some(&bad) = values.iter().find(|&&v| v >= upper) {
+                return Err(PyValueError::new_err(format!(
+                    "'{}' contains index {}, which is out of range (< {})", key, bad, upper
+                )));
+            }
+        }
+        Ok(values.clone())
+    };
+
+    let mut sol = Solution::new(data.n_trips, data.n_depots, data.objectives.len());
+    sol.successors   = get("successors", None)?;
+    sol.vehicle_type = get("vehicle_type", Some(data.n_vehicle_types))?;
+    sol.supply_type  = get("supply_type", Some(data.n_supply_types))?;
+    sol.depot        = get("depot", Some(data.n_depots))?;
+    Ok(sol)
 }
 
 // -----------------------------------------------------------------------------
@@ -566,18 +1032,13 @@ fn parse_objective(
     depot_capacity_pricing: &[Vec<(usize, f64)>],
 ) -> PyResult<ObjectiveKind> {
     match kind {
-        "InitialCost" => Ok(ObjectiveKind::InitialCost),
-        "DailyCost"   => Ok(ObjectiveKind::DailyCost {
-            emissions_cost: params.get("emissions_cost").copied().unwrap_or(0.0),
-        }),
-        "Capital"     => Ok(ObjectiveKind::Capital {
+        "Capital" => Ok(ObjectiveKind::Capital {
             discount_rate: params.get("discount_rate").copied().unwrap_or(0.0),
         }),
         "Operational" => Ok(ObjectiveKind::Operational {
             schedules_per_period: params.get("schedules_per_period").copied().unwrap_or(1.0),
             discount_rate:        params.get("discount_rate").copied().unwrap_or(0.0),
         }),
-        "Emissions" => Ok(ObjectiveKind::Emissions),
         "FleetPortion" => Ok(ObjectiveKind::FleetPortion {
             included: included.to_vec(),
         }),
@@ -586,9 +1047,8 @@ fn parse_objective(
             discount_rate:        params.get("discount_rate").copied().unwrap_or(0.0),
             depot_capacity_pricing: depot_capacity_pricing.to_vec(),
         }),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Unknown objective kind '{}'. Valid kinds: \
-             InitialCost, DailyCost, Capital, Operational, Emissions, FleetPortion, TotalCost",
+        other => Err(PyValueError::new_err(format!(
+            "Unknown objective kind '{}'. Valid kinds: Capital, Operational, FleetPortion, TotalCost",
             other
         ))),
     }

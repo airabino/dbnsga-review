@@ -41,6 +41,17 @@ class NpEncoder(json.JSONEncoder):
     '''
     def default(self, obj):
 
+        if isinstance(obj, dict):
+
+            return {
+                (int(k) if isinstance(k, np.integer) else k): convert_numpy(v)
+                for k, v in obj.items()
+            }
+
+        if isinstance(obj, list):
+            
+            return [convert_numpy(i) for i in obj]
+
         if isinstance(obj, np.integer):
 
             return int(obj)

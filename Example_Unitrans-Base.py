@@ -14,10 +14,9 @@ import matplotlib.pyplot as plt
 
 import fleet_opt_core
 
-import src_new as src
+import dbnsga as src
 
-from src_new.reload import deep_reload
-from src_new import style
+from dbnsga import style
 matplotlib.rcParams.update(**style['rcparams'])
 
 '''
@@ -117,8 +116,8 @@ print(f'\n\nDone in {elapsed:.1f}s\n')
 
 kw = {
     'seed': 460780573,
-    'max_iter': 50,
-    'min_iter': 10,
+    'max_iter': 500,
+    'min_iter': 100,
     'population_size': 250,
     'crossover_probability': 0.5,
     'mutation_probability': 0.005,
@@ -135,7 +134,7 @@ t0 = time.perf_counter()
 population, generations = src.rust_bridge.optimize(
     rust_net, initial_population, **kw
 )
-generations = {i: generations[i] for i in np.sort(list(generations.keys()))}
+generations = {int(i): generations[i] for i in np.sort(list(generations.keys()))}
 
 elapsed = time.perf_counter() - t0
 print(f'\nDone in {elapsed:.1f}s  |  {len(generations)} generations stored\n')
@@ -143,8 +142,6 @@ print(f'\nDone in {elapsed:.1f}s  |  {len(generations)} generations stored\n')
 '''
 Converting rust outputs into Python objects
 '''
-
-deep_reload(src)
 
 rs_pop_dict = src.rust_bridge.rust_pop_to_python_format(population, index_maps)
 
@@ -154,9 +151,15 @@ py_solutions = src.rust_bridge.resolve_pareto_front(
 py_pop_dict  = src.optimization.population_to_dict(py_solutions)
 
 '''
+Saving
+'''
+
+network.to_json(generations, 'generations.json')
+network.to_json(network.data(py_solutions), 'population.json')
+
+'''
 Plotting Pareto Compositions
 '''
-deep_reload(src)
 
 matplotlib.rcParams.update(**style['rcparams'])
 fig, ax = plt.subplots(1, 2, figsize = (10, 4.5))

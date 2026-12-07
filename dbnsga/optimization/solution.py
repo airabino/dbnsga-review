@@ -325,8 +325,12 @@ class Solution():
             supply_events = self._supply_events(tours)
             supply_events = self._port_assignment(network, supply_events)
 
+            # Required Fleet
+            self.fleet, self.reserve_fleet = self._fleet(network)
+
             self.tours = tours
             self.supply_events = supply_events
+            # self.fleet = fleet
 
         else:
 
@@ -503,7 +507,9 @@ class Solution():
 
         p = np.array(list(network.depot_probabilities.values()))
         p /= p.sum()
-        selected_depot = rng.choice(network.depots, size = len(network.trips.nodes), p=p)
+        selected_depot = rng.choice(
+            network.depot_names, size = len(network.trips.nodes), p=p
+            )
         
         selected_vehicle_type = pick_one_from_each_weighted(network.trip_vehicle_types, rng)
 
@@ -666,13 +672,13 @@ class Solution():
 
             rng = np.random.default_rng()
 
-        m = len(network.depots)
+        m = len(network.depot_names)
         alpha = np.exp(rng.uniform(
             np.log(self.dirichlet_alpha_min), np.log(self.dirichlet_alpha_max))
         )
         p =  rng.dirichlet(np.full(m, alpha))
 
-        selected = rng.choice(network.depots, size = len(network.trips.nodes), p=p)
+        selected = rng.choice(network.depot_names, size = len(network.trips.nodes), p=p)
 
         depot = {s: selected[i] for i, s in enumerate(network.trips.nodes)}
 
@@ -828,7 +834,7 @@ class Solution():
 
         # Creating heaps for buses at depots
         vehicle_type_heaps = {
-            d: {v: [] for v in network.vehicle_types.keys()} for d in network.depots
+            d: {v: [] for v in network.vehicle_types.keys()} for d in network.depot_names
         }
 
         # Loading tours in to the tour heap by start time
@@ -947,7 +953,7 @@ class Solution():
 
         # Creating heaps for buses at depots
         port_type_heaps = {
-            d: {v: [] for v in network.supply_types.keys()} for d in network.depots
+            d: {v: [] for v in network.supply_types.keys()} for d in network.depot_names
         }
 
         # Loading events in to the heap by latest finish time
@@ -1026,7 +1032,7 @@ class Solution():
         locations = network.locations
 
         tour_trips = tour['trips']
-        depot = tour['depot']
+        depot = network.depots[tour['depot']].location
 
         first_trip_start = trips._node[tour_trips[0]]['start']
         first_trip_location = trips._node[tour_trips[0]]['start_location']
@@ -1077,6 +1083,101 @@ class Solution():
         tour['nsd'] = duration - service_duration
 
         return tour
+    
+    def _fleet(self, network):
+
+        fleet = {
+            'vehicles': {d: [] for d in network.depot_names},
+            'ports': {d: [] for d in network.depot_names},
+            }
+        # reserve_fleet = {
+        #     'vehicles': [],
+        #     'ports': [],
+        #     }
+
+        reserve_vehicles = []
+        reserve_ports = []
+
+        vehicle_type_counts = defaultdict(lambda: defaultdict(int))
+
+        for depot, vehicles in self.vehicles.items():
+            for vehicle in vehicles:
+
+                vehicle_type_counts[depot][vehicle.type] += 1
+
+        for depot, counts in vehicle_type_counts.items():
+            for vehicle_type, count in counts.items():
+
+                vehicle_type_obj = network.vehicle_types[vehicle_type]
+
+                reserve = int(np.ceil(
+                    count * (1 - vehicle_type_obj.availability)
+                    ))
+
+                fleet['vehicles'][depot].extend([vehicle_type for _ in range(count)])
+                reserve_vehicles.extend(
+                    [vehicle_type for _ in range(reserve)]
+                    )
+
+        port_type_counts = defaultdict(lambda: defaultdict(int))
+
+        for depot, ports in self.ports.items():
+            for port in ports:
+
+                port_type_counts[depot][port.type] += 1
+
+        for depot, counts in port_type_counts.items():
+            for port_type, count in counts.items():
+
+                port_type_obj = network.supply_types[port_type]
+
+                reserve = int(np.ceil(
+                    count * (1 - port_type_obj.availability)
+                    ))
+
+                fleet['ports'][depot].extend([port_type for _ in range(count)])
+                reserve_ports.extend(
+                    [port_type for _ in range(reserve)]
+                    )
+
+        
+        # Greedy allocation of the reserves
+        counts = {
+            'vehicles': {d: len(v) for d, v in fleet['vehicles'].items()},
+            'ports': {d: len(v) for d, v in fleet['ports'].items()},
+            }
+        reserve_fleet = {
+            'vehicles': {d: [] for d in network.depot_names},
+            'ports': {d: [] for d in network.depot_names},
+            }
+
+        for vehicle in reserve_vehicles:
+
+            depot_costs = [
+                network.depots[v].next_vehicle_cost(counts['vehicles'][v]) \
+                for v in network.depot_names
+                ]
+
+            depot = network.depot_names[np.argmin(depot_costs)]
+
+            fleet['vehicles'][depot].append(vehicle)
+            reserve_fleet['vehicles'][depot].append(vehicle)
+            counts['vehicles'][depot] += 1
+
+        for port in reserve_ports:
+
+            depot_costs = [
+                network.depots[v].next_port_cost(counts['ports'][v]) \
+                for v in network.depot_names
+                ]
+
+            depot = network.depot_names[np.argmin(depot_costs)]
+
+            fleet['ports'][depot].append(port)
+            reserve_fleet['ports'][depot].append(port)
+            counts['ports'][depot] += 1
+
+        return fleet, reserve_fleet
 
     @classmethod
     def _increment(self):

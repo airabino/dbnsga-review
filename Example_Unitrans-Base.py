@@ -116,8 +116,8 @@ print(f'\n\nDone in {elapsed:.1f}s\n')
 
 kw = {
     'seed': 460780573,
-    'max_iter': 500,
-    'min_iter': 100,
+    'max_iter': 5000,
+    'min_iter': 1000,
     'population_size': 250,
     'crossover_probability': 0.5,
     'mutation_probability': 0.005,

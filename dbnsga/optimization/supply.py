@@ -22,19 +22,19 @@ class Port_Type():
 		# Efficiency of resupply equipment
 		self.efficiency = kwargs.get('efficiency', 1)
 
-		# Maximum rate of energy resupply
-		self.emissions = kwargs.get('emissions', 0)
+		self.availability = kwargs.get('availability', 1)
 
-		# Cost parameters (scaling with service life)
-		# Cost to acquire the station
-		self.fixed_cost = kwargs.get('fixed_cost', 0)
-		self.unit_cost = kwargs.get('unit_cost', 0)
-		self.annual_cost = kwargs.get('annual_cost', 0)
-		self.disposal_cost = kwargs.get('disposal_cost', 0)
-		self.service_periods = kwargs.get('service_periods', 1)
+		# Cost parameters
+		self.fixed_cost = kwargs.get('fixed_cost', 0) # Cost to purchase at least one
+		self.unit_cost = kwargs.get('unit_cost', 0) # Cost per vehicle
+		self.annual_cost = kwargs.get('annual_cost', 0) # Recurring period costs
+		self.service_periods = kwargs.get('service_periods', 1) # Vehicle length of service
 
-		# Operational cost (scaling with energy dispensed)
-		self.operational_cost = kwargs.get('operational_cost', 0)
+		# Energy-scaling costs for vehicles based at the depot
+		self.operational_cost = kwargs.get('operational_cost', 0.)
+
+		# Size of the vehicle relative for lot capacity
+		self.size = kwargs.get('size', 1)
 
 		# Probability for generation and mutation
 		self.probability = kwargs.get('probability', 1.0)

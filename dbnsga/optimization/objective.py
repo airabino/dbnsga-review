@@ -19,37 +19,6 @@ class Objective():
 
         return cost
 
-class N_Tours():
-    '''
-    An objective is used to evaluate a solution
-    '''
-
-    def __init__(self, **kwargs):
-
-        self.minimize = kwargs.get('minimize', True)
-
-    def evaluate_solution(self, network, solution):
-
-        cost = len(solution.tours)
-
-        return cost
-
-class NSD():
-    '''
-    An objective is used to evaluate a solution
-    '''
-
-    def __init__(self, **kwargs):
-
-        self.minimize = kwargs.get('minimize', True)
-
-    def evaluate_solution(self, network, solution):
-
-        cost = sum(t['nsd'] for t in solution.tours)
-
-        return cost
-
-
 class Total_Cost(Objective):
 
     def __init__(self, **kwargs):
@@ -215,17 +184,21 @@ class Capital_Cost(Objective):
 
         return cost
 
-    def vehicles(self, network, solution):
+    def vehicles1(self, network, solution):
 
         cost = 0.
 
         discount = 1 + self.discount_rate
+
+        vehicle_type_counts = defaultdict(int)
 
         for depot, vehicles in solution.vehicles.items():
 
             depot_types = []
 
             for vehicle in vehicles:
+
+                vehicle_type_counts[vehicle.type] += 1
 
                 initial_cost = vehicle.unit_cost
 
@@ -247,6 +220,47 @@ class Capital_Cost(Objective):
                     )
 
                 cost += sum(cash_flows)
+
+        return cost
+
+    def vehicles(self, network, solution):
+
+        cost = 0.
+
+        discount = 1 + self.discount_rate
+
+        vehicle_type_counts = defaultdict(int)
+
+        for depot, vehicles in solution.vehicles.items():
+            for vehicle in vehicles:
+
+                vehicle_type_counts[vehicle.type] += 1
+
+        for vehicle_type, count in vehicle_type_counts.items():
+
+            vehicle_type_obj = network.vehicle_types[vehicle_type]
+
+            # reserve = np.ceil(
+            #     count * (1 - vehicle_type_obj.availability)
+            #     )
+            # total_vehicles = count + reserve
+
+            total_vehicles = count
+
+            # Periodical cash flows
+            cash_flows = []
+
+            for period in range(1, vehicle_type_obj.service_periods):
+
+                    cash_flow = vehicle_type_obj.annual_cost
+
+                    cash_flows.append(cash_flow / discount ** period)
+
+            cash_flows[0] += vehicle_type_obj.unit_cost
+
+            cost_per_vehicle = sum(cash_flows)
+
+            cost += cost_per_vehicle * total_vehicles
 
         return cost
 
@@ -276,10 +290,6 @@ class Capital_Cost(Objective):
                     cash_flow = port.annual_cost
 
                     cash_flows.append(cash_flow / discount ** period)
-
-                cash_flows[-1] += (
-                    port.disposal_cost / discount ** port.service_periods
-                    )
 
                 cost += sum(cash_flows)
 

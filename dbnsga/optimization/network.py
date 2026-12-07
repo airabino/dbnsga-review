@@ -127,6 +127,8 @@ def population_to_dict(population):
             'supply_type': deepcopy(solution.supply_type),
             'tours': deepcopy(solution.tours),
             'supply_events': deepcopy(solution.supply_events),
+            'fleet': deepcopy(solution.fleet),
+            'reserve_fleet': deepcopy(solution.reserve_fleet),
             'vehicles': {d: [vi.type for vi in v] for d, v in solution.vehicles.items()},
             'ports': {d: [vi.type for vi in v] for d, v in solution.ports.items()}
         }
@@ -171,11 +173,11 @@ class Network():
             ]
 
         # Depots of the network
-        self.depots = (
-            [k for k, v in self.locations._node.items() if v['type'] == 'depot']
-            )
+        self.depots = kwargs.get('depots', {})
+        self.depot_names = list(self.depots.keys())
+        self.depot_locations = [v.location for v in self.depots.values()]
         self.depot_probabilities = (
-            {k: self.locations._node[k].get('probability', 1.) for k in self.depots}
+            {k: v.probability for k, v in self.depots.items()}
             )
 
         # Objective objects used for evaluation

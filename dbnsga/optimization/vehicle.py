@@ -1,9 +1,3 @@
-import os
-import sys
-import time
-import numpy as np
-import networkx as nx
-
 class Vehicle_Type():
 
 	def __init__(self, **kwargs):
@@ -22,22 +16,19 @@ class Vehicle_Type():
 		# Energy consumption rate
 		self.consumption = kwargs.get('consumption', 1)
 
-		# Maximum rate of energy resupply
-		self.emissions = kwargs.get('emissions', 0)
+		self.availability = kwargs.get('availability', 1)
 
-		# Cost parameters (scaling with service life)
-		# Cost to acquire the vehicle
-		self.fixed_cost = kwargs.get('fixed_cost', 0)
-		self.unit_cost = kwargs.get('unit_cost', 0)
-		self.annual_cost = kwargs.get('annual_cost', 0)
-		self.disposal_cost = kwargs.get('disposal_cost', 0)
-		self.service_periods = kwargs.get('service_periods', 1)
+		# Cost parameters
+		self.fixed_cost = kwargs.get('fixed_cost', 0) # Cost to purchase at least one
+		self.unit_cost = kwargs.get('unit_cost', 0) # Cost per vehicle
+		self.annual_cost = kwargs.get('annual_cost', 0) # Recurring period costs
+		self.service_periods = kwargs.get('service_periods', 1) # Vehicle length of service
 
-		# Operational cost (scaling with time operated)
-		self.operational_cost = kwargs.get('operational_cost', 0)
+		# Time-scaling costs (e.g. driver labor) for vehicles based at the depot
+		self.operational_cost = kwargs.get('operational_cost', 0.)
 
-		# Energy consumption rate
-		self.consumption = kwargs.get('consumption', 1)
+		# Size of the vehicle relative for lot capacity
+		self.size = kwargs.get('size', 1)
 
 		# Probability for generation and mutation
 		self.probability = kwargs.get('probability', 1.0)

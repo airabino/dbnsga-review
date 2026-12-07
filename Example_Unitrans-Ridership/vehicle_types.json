@@ -1,6 +1,6 @@
 [
     {
-        "type": "BEV-40-SD",
+        "type": "BEV-SD",
         "supply_types": ["DC-PLUG", "DC-PANTO"],
         "energy_capacity": 1980000000.0,
         "resupply_rate": 450000.0,
@@ -15,7 +15,7 @@
         "probability": 1
     },
     {
-        "type": "BEV-40-DD",
+        "type": "BEV-DD",
         "supply_types": ["DC-PLUG", "DC-PANTO"],
         "energy_capacity": 1980000000.0,
         "resupply_rate": 450000.0,
@@ -30,11 +30,11 @@
         "probability": 1
     },
     {
-        "type": "ICEV-40-SD",
+        "type": "ICEV-SD",
         "supply_types": ["DIESEL-PUMP"],
         "energy_capacity": 18648000000.0,
         "resupply_rate": 88799999.99999999,
-        "consumption": 8013.6,
+        "consumption": 25283.0,
         "emissions": 7.642642642642643e-05,
         "fixed_cost": 0,
         "unit_cost": 280000,
@@ -45,11 +45,11 @@
         "probability": 1
     },
     {
-        "type": "ICEV-40-DD",
+        "type": "ICEV-DD",
         "supply_types": ["DIESEL-PUMP"],
         "energy_capacity": 18648000000.0,
         "resupply_rate": 88799999.99999999,
-        "consumption": 8500.0,
+        "consumption": 27000.0,
         "emissions": 7.642642642642643e-05,
         "fixed_cost": 0,
         "unit_cost": 380000,

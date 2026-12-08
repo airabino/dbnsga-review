@@ -9,7 +9,7 @@
 //   successors[trip_idx] >= n_trips → depot sentinel
 //
 // Mirrors Solution.generate() / cross() / mutate() in
-// src_new/optimization/solution.py. Crossover and mutation are separate
+// dbnsga/optimization/solution.py. Crossover and mutation are separate
 // operators (Python's Network.cross_population / mutate_population).
 // =============================================================================
 

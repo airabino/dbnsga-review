@@ -6,7 +6,7 @@ edition = "2021"
 [lib]
 name = "fleet_opt_core"
 crate-type = ["cdylib"]
-path = "rust_src_new/lib.rs"
+path = "rust_src/lib.rs"
 
 [dependencies]
 pyo3 = { version = "0.22", features = ["extension-module"] }

@@ -1,0 +1,318 @@
+--- a/dbnsga/rust_bridge.py
++++ b/dbnsga/rust_bridge.py
+@@ -1,18 +1,14 @@
+ """
+-rust_bridge.py — Converts the Python Network data model (src_new) into the
++rust_bridge.py — Converts the Python Network data model (dbnsga) into the
+ flat array format expected by fleet_opt_core.RustNetwork built from
+-rust_src_new, and converts Rust results back.
+-
+-This is the replacement for src_new/rust_bridge.py (which still targets the
+-rust_src_old interface). It uses relative imports, so it is meant to live at
+-src_new/rust_bridge.py.
++rust_src, and converts Rust results back.
+ 
+ This module is the only place that knows about both the Python data model
+-(NetworkX graphs, Vehicle_Type / Port_Type objects, objective and constraint
++(NetworkX graphs, Vehicle_Type / Port_Type / Depot objects, objective and constraint
+ classes) and the Rust interface.
+ 
+ Usage:
+-    from src_new.rust_bridge import (
++    from dbnsga.rust_bridge import (
+         build_rust_network, hot_start, optimize, rust_pop_to_python_format,
+         )
+     rust_net, index_maps = build_rust_network(network)
+@@ -29,7 +25,7 @@
+     # initial = hot_start(rust_net, pop_dict, index_maps)
+ 
+     population, generations = optimize(
+-        rust_net, initial, max_iter=300, population_size=150,
++        rust_net, initial, index_maps=index_maps, max_iter=300, population_size=150,
+         mutation_probability=0.01, crossover_probability=0.5, seed=0,
+         preserve_pareto=True, # default; False keeps no unmutated first front
+         notebook=False, # default; True shows progress in the notebook cell
+@@ -78,7 +74,7 @@
+ 
+     Parameters
+     ----------
+-    network : src_new.optimization.network.Network
++    network : dbnsga.optimization.network.Network
+ 
+     Returns
+     -------
+@@ -166,14 +162,25 @@
+     adj_targets = np.array(adj_target_list, dtype=np.int64)
+ 
+     # -----------------------------------------------------------------------
+-    # 6. Depot location indices and sampling weights
+-    #    network.depots order defines depot_idx (0, 1, ...) used in Rust.
++    # 6. Depots: location index, sampling weight and capacity price tiers
++    #    network.depot_names order defines depot_idx (0, 1, ...) used in Rust.
+     # -----------------------------------------------------------------------
+-    depot_location_indices = [loc_to_idx[loc] for loc in network.depots]
++    depot_names = list(network.depot_names)
++    depot_location_indices = [
++        loc_to_idx[network.depots[d].location] for d in depot_names
++    ]
+     depot_probabilities = np.array(
+-        [network.depot_probabilities[d] for d in network.depots], dtype=np.float64,
++        [network.depot_probabilities[d] for d in depot_names], dtype=np.float64,
+     )
+-    depot_to_idx = {name: idx for idx, name in enumerate(network.depots)}
++    depot_vehicle_capacity_costs = [
++        [(int(t), float(p)) for t, p in network.depots[d].vehicle_capacity_cost]
++        for d in depot_names
++    ]
++    depot_port_capacity_costs = [
++        [(int(t), float(p)) for t, p in network.depots[d].port_capacity_cost]
++        for d in depot_names
++    ]
++    depot_to_idx = {name: idx for idx, name in enumerate(depot_names)}
+ 
+     # -----------------------------------------------------------------------
+     # 7. Vehicle type arrays
+@@ -182,11 +189,10 @@
+     vt_energy_capacities = np.zeros(n_vt, dtype=np.float64)
+     vt_resupply_rates    = np.zeros(n_vt, dtype=np.float64)
+     vt_consumptions      = np.zeros(n_vt, dtype=np.float64)
+-    vt_emissions         = np.zeros(n_vt, dtype=np.float64)
++    vt_availabilities    = np.zeros(n_vt, dtype=np.float64)
+     vt_fixed_costs       = np.zeros(n_vt, dtype=np.float64)
+     vt_unit_costs        = np.zeros(n_vt, dtype=np.float64)
+     vt_annual_costs      = np.zeros(n_vt, dtype=np.float64)
+-    vt_disposal_costs    = np.zeros(n_vt, dtype=np.float64)
+     vt_service_periods   = np.zeros(n_vt, dtype=np.int64)
+     vt_operational_costs = np.zeros(n_vt, dtype=np.float64)
+     vt_supply_type_indices = []  # list[list[int]]
+@@ -197,11 +203,10 @@
+         vt_energy_capacities[i] = vt.energy_capacity
+         vt_resupply_rates[i]    = vt.resupply_rate
+         vt_consumptions[i]      = vt.consumption
+-        vt_emissions[i]         = vt.emissions
++        vt_availabilities[i]    = vt.availability
+         vt_fixed_costs[i]       = vt.fixed_cost
+         vt_unit_costs[i]        = vt.unit_cost
+         vt_annual_costs[i]      = vt.annual_cost
+-        vt_disposal_costs[i]    = vt.disposal_cost
+         vt_service_periods[i]   = vt.service_periods
+         vt_operational_costs[i] = vt.operational_cost
+         vt_supply_type_indices.append(
+@@ -216,13 +221,12 @@
+     st_resupply_rates    = np.zeros(n_st, dtype=np.float64)
+     st_operating_times   = np.zeros(n_st, dtype=np.float64)
+     st_efficiencies      = np.zeros(n_st, dtype=np.float64)
++    st_availabilities    = np.zeros(n_st, dtype=np.float64)
+     st_fixed_costs       = np.zeros(n_st, dtype=np.float64)
+     st_unit_costs        = np.zeros(n_st, dtype=np.float64)
+     st_annual_costs      = np.zeros(n_st, dtype=np.float64)
+-    st_disposal_costs    = np.zeros(n_st, dtype=np.float64)
+     st_service_periods   = np.zeros(n_st, dtype=np.int64)
+     st_operational_costs = np.zeros(n_st, dtype=np.float64)
+-    st_emissions         = np.zeros(n_st, dtype=np.float64)
+     st_probabilities     = np.zeros(n_st, dtype=np.float64)
+ 
+     for name, i in st_name_to_idx.items():
+@@ -230,13 +234,12 @@
+         st_resupply_rates[i]    = st.resupply_rate
+         st_operating_times[i]   = st.operating_time
+         st_efficiencies[i]      = st.efficiency
++        st_availabilities[i]    = st.availability
+         st_fixed_costs[i]       = st.fixed_cost
+         st_unit_costs[i]        = st.unit_cost
+         st_annual_costs[i]      = st.annual_cost
+-        st_disposal_costs[i]    = st.disposal_cost
+         st_service_periods[i]   = st.service_periods
+         st_operational_costs[i] = st.operational_cost
+-        st_emissions[i]         = st.emissions
+         st_probabilities[i]     = float(network.supply_type_probabilities[name])
+ 
+     # -----------------------------------------------------------------------
+@@ -245,7 +248,6 @@
+     objective_kinds                  = []
+     objective_params_list            = []
+     objective_included_types         = []
+-    objective_depot_capacity_pricing = []
+     objective_names                  = list(network.objectives.keys())
+ 
+     for obj in network.objectives.values():
+@@ -264,17 +266,8 @@
+             if name in vt_name_to_idx
+         ])
+ 
+-        depot_capacity_pricing = getattr(obj, 'depot_capacity_pricing', {})
+-        objective_depot_capacity_pricing.append([
+-            [
+-                (int(threshold), float(price))
+-                for threshold, price in depot_capacity_pricing.get(depot, [])
+-            ]
+-            for depot in network.depots
+-        ])
+-
+     # -----------------------------------------------------------------------
+-    # 10. Constraint configuration (penalty-based, src_new/constraint.py)
++    # 10. Constraint configuration (penalty-based, dbnsga/optimization/constraint.py)
+     #     At most one constraint of each class is supported.
+     # -----------------------------------------------------------------------
+     fleet_portion_active   = False
+@@ -313,14 +306,14 @@
+             fleet_portion_penalty = float(constraint.penalty)
+ 
+         elif class_name == 'Port_Limit':
+-            port_limits = [_NO_LIMIT] * len(network.depots)
++            port_limits = [_NO_LIMIT] * len(depot_names)
+             for depot_name, limit in constraint.sizes.items():
+                 if depot_name in depot_to_idx and np.isfinite(limit):
+                     port_limits[depot_to_idx[depot_name]] = int(limit)
+             port_limit_penalty = float(constraint.penalty)
+ 
+         elif class_name == 'Lot_Size_Limit':
+-            lot_size_limits = [_NO_LIMIT] * len(network.depots)
++            lot_size_limits = [_NO_LIMIT] * len(depot_names)
+             for depot_name, limit in constraint.sizes.items():
+                 if depot_name in depot_to_idx and np.isfinite(limit):
+                     lot_size_limits[depot_to_idx[depot_name]] = int(limit)
+@@ -337,16 +330,17 @@
+         duration_matrix, distance_matrix,
+         depot_location_indices,
+         depot_probabilities,
+-        vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
+-        vt_fixed_costs, vt_unit_costs, vt_annual_costs, vt_disposal_costs,
++        depot_vehicle_capacity_costs, depot_port_capacity_costs,
++        vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_availabilities,
++        vt_fixed_costs, vt_unit_costs, vt_annual_costs,
+         vt_service_periods, vt_operational_costs, vt_supply_type_indices,
+         vt_probabilities,
+-        st_resupply_rates, st_operating_times, st_efficiencies,
+-        st_fixed_costs, st_unit_costs, st_annual_costs, st_disposal_costs,
+-        st_service_periods, st_operational_costs, st_emissions,
++        st_resupply_rates, st_operating_times, st_efficiencies, st_availabilities,
++        st_fixed_costs, st_unit_costs, st_annual_costs,
++        st_service_periods, st_operational_costs,
+         st_probabilities,
+         objective_kinds, objective_params_list, objective_included_types,
+-        objective_depot_capacity_pricing, objective_names,
++        objective_names,
+         fleet_portion_active, fleet_portion_included,
+         fleet_portion_min, fleet_portion_penalty,
+         port_limits, port_limit_penalty,
+@@ -367,7 +361,7 @@
+         'loc_to_idx':     loc_to_idx,
+         'idx_to_loc':     {v: k for k, v in loc_to_idx.items()},
+         # depot_order[depot_idx] → depot name
+-        'depot_order':    list(network.depots),
++        'depot_order':    depot_names,
+         'depot_to_idx':   depot_to_idx,
+         'n_trips':        rust_net.n_trips(),
+         'n_depots':       rust_net.n_depots(),
+@@ -432,7 +426,7 @@
+     rust_net : fleet_opt_core.RustNetwork
+     data : list or dict
+         Solutions with the fields successors, vehicle_type, supply_type and
+-        depot, keyed by trip id with names as values (src_new's Solution
++        depot, keyed by trip id with names as values (dbnsga's Solution
+         format), as Solution objects or dicts. A dict keyed by solution index,
+         as returned by rust_pop_to_python_format(), is also accepted.
+     index_maps : dict
+@@ -445,8 +439,8 @@
+     return rust_net.hot_start(python_pop_to_rust_format(data, index_maps))
+ 
+ def optimize(
+-    rust_net, population, notebook=False, progress_path=None, disable_pb=False,
+-    **kwargs
++    rust_net, population, index_maps=None, notebook=False, progress_path=None,
++    disable_pb=False, **kwargs
+     ):
+     """
+     RustNetwork.optimize() with the progress display of Network.optimize().
+@@ -456,6 +450,10 @@
+     rust_net : fleet_opt_core.RustNetwork
+     population : fleet_opt_core.RustPopulation
+         From rust_net.cold_start() or hot_start().
++    index_maps : dict
++        From build_rust_network(). When given, the vehicle_counts and
++        port_counts of each generation are keyed by type name, as in
++        Network.optimize(), rather than by type index.
+     notebook : bool
+         True draws the display in the notebook cell, False in the terminal.
+     progress_path : str
+@@ -472,19 +470,49 @@
+     """
+     with progress_session(progress_path, notebook=notebook, disable=disable_pb) as path:
+ 
+-        return rust_net.optimize(
++        population, generations = rust_net.optimize(
+             population, disable_pb=True, progress_path=path, **kwargs
+             )
+ 
++    if index_maps is not None:
++
++        name_generation_counts(generations, index_maps)
++
++    return population, generations
++
++def name_generation_counts(generations, index_maps):
++    """
++    Key the vehicle_counts and port_counts of RustNetwork.optimize()
++    generations by type name instead of type index, in place, as
++    Solution.statistics() does. Returns generations.
++    """
++
++    idx_to_vt = index_maps['idx_to_vt_name']
++    idx_to_st = index_maps['idx_to_st_name']
++
++    for generation in generations.values():
++        for statistics in generation.values():
++            statistics['vehicle_counts'] = {
++                idx_to_vt[i]: n for i, n in statistics['vehicle_counts'].items()
++            }
++            statistics['port_counts'] = {
++                idx_to_st[i]: n for i, n in statistics['port_counts'].items()
++            }
++
++    return generations
++
+ def rust_pop_to_python_format(rust_population, index_maps):
+     """
+     Convert Rust optimize() output into dicts keyed by solution index, with
+-    genes translated back to the names used by src_new's Solution:
++    genes translated back to the names used by dbnsga's Solution:
+ 
+       successors  : trip idx → trip_id; values >= n_trips → 'depot'
+       vehicle_type: vt idx   → vehicle type name
+       supply_type : st idx   → supply type name
+       depot       : depot idx → depot name
++      fleet, reserve_fleet : {'vehicles': {depot name: [vehicle type names]},
++                              'ports': {depot name: [supply type names]}},
++                             as Solution.fleet / reserve_fleet
+     """
+ 
+     idx_to_trip = index_maps['idx_to_trip']
+@@ -493,6 +521,18 @@
+     depot_order = index_maps['depot_order']
+     n_trips     = index_maps['n_trips']
+ 
++    def fleet(rust_fleet):
++        return {
++            'vehicles': {
++                depot_order[d]: [idx_to_vt[v] for v in items]
++                for d, items in enumerate(rust_fleet['vehicles'])
++            },
++            'ports': {
++                depot_order[d]: [idx_to_st[p] for p in items]
++                for d, items in enumerate(rust_fleet['ports'])
++            },
++        }
++
+     output = {}
+     for sol_idx, sol in enumerate(rust_population):
+         successors = {
+@@ -521,6 +561,8 @@
+             'vehicle_type': vehicle_type,
+             'supply_type':  supply_type,
+             'depot':        depot,
++            'fleet':        fleet(sol['fleet']),
++            'reserve_fleet': fleet(sol['reserve_fleet']),
+         }
+     return output
+ 

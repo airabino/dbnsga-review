@@ -15,7 +15,7 @@
 //     automatically Send + Sync).
 //   - Solution is Clone so offspring can be created from parents.
 //
-// Mirrors src_new/optimization: Vehicle_Type, Port_Type (supply types),
+// Mirrors dbnsga/optimization: Vehicle_Type, Port_Type (supply types), Depot,
 // Solution, objectives and penalty-based constraints.
 // =============================================================================
 
@@ -34,20 +34,23 @@ pub struct VehicleType {
     pub resupply_rate: f64,
     /// J/m — energy consumed per metre of travel.
     pub consumption: f64,
-    /// g CO₂-eq/m — tailpipe emissions per metre (0 for BEV/FCEV).
-    pub emissions: f64,
-    /// $ — one-time setup cost applied once per depot per vehicle type.
+    /// Fraction of vehicles available for service, in (0, 1]. Reserve
+    /// vehicles cover the rest (see solve::assign_fleet).
+    pub availability: f64,
+    /// $ — one-time cost of buying any vehicles of this type (charged once
+    /// across the network).
     pub fixed_cost: f64,
     /// $ — per-vehicle acquisition cost.
     pub unit_cost: f64,
     /// $/year — annual maintenance cost per vehicle.
     pub annual_cost: f64,
-    /// $ — end-of-life disposal cost per vehicle.
-    pub disposal_cost: f64,
     /// Years of service life (used for NPV calculations).
     pub service_periods: usize,
     /// $/s — time-based operational cost (driver pay, etc.) per second of tour.
     pub operational_cost: f64,
+    /// Space one vehicle takes up at a depot (Python: size), compared with
+    /// Depot::vehicle_capacity.
+    pub size: f64,
     /// Indices into NetworkData::supply_types for compatible supply types.
     /// Replaces Python's supply_types: List[str].
     pub supply_type_indices: Vec<usize>,
@@ -72,20 +75,23 @@ pub struct PortType {
     pub operating_time: f64,
     /// Dimensionless — energy transfer efficiency (1.0 = lossless).
     pub efficiency: f64,
-    /// $ — one-time installation cost applied once per depot per port type.
+    /// Fraction of ports available for service, in (0, 1]. Reserve ports
+    /// cover the rest (see solve::assign_fleet).
+    pub availability: f64,
+    /// $ — one-time cost of buying any ports of this type (charged once
+    /// across the network).
     pub fixed_cost: f64,
     /// $ — per-port equipment cost.
     pub unit_cost: f64,
     /// $/year — annual operation and maintenance cost per port.
     pub annual_cost: f64,
-    /// $ — end-of-life disposal cost per port.
-    pub disposal_cost: f64,
     /// Years of service life.
     pub service_periods: usize,
     /// $/J — energy-based operational cost per joule dispensed.
     pub operational_cost: f64,
-    /// g CO₂-eq/J — emissions per joule of energy dispensed (0 for zero-emission ports).
-    pub emissions: f64,
+    /// Space one port takes up at a depot (Python: size), compared with
+    /// Depot::port_capacity.
+    pub size: f64,
 }
 
 impl PortType {
@@ -97,6 +103,25 @@ impl PortType {
         let power = vehicle_resupply_rate.min(self.resupply_rate);
         energy / power + self.operating_time
     }
+}
+
+// -----------------------------------------------------------------------------
+// Depots
+// -----------------------------------------------------------------------------
+
+/// A depot: where vehicles are based and ports are built. Mirrors Python's
+/// Depot.
+///
+/// Capacities are in the same units as VehicleType::size and PortType::size.
+/// f64::INFINITY means no limit (Python's np.inf default).
+#[derive(Clone, Debug)]
+pub struct Depot {
+    /// Index into the location matrices (Python: Depot.location).
+    pub location_idx: usize,
+    /// Space for vehicles (Python: Depot.vehicle_capacity).
+    pub vehicle_capacity: f64,
+    /// Space for ports (Python: Depot.port_capacity).
+    pub port_capacity: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -141,7 +166,7 @@ pub struct Tour {
     /// Unique vehicle instance identifier within this solution (Python: tour['vehicle_idx']).
     pub vehicle_instance_idx: usize,
     /// Depot the vehicle departs from and returns to
-    /// (index into NetworkData::depot_location_indices; Python: tour['depot']).
+    /// (index into NetworkData::depots; Python: tour['depot']).
     pub depot_idx: usize,
     /// Wall-clock departure time (s from midnight), including deadhead from the depot.
     pub start: f64,
@@ -168,7 +193,7 @@ pub struct SupplyEvent {
     pub supply_type_idx: usize,
     /// Unique port instance identifier within this solution.
     pub port_instance_idx: usize,
-    /// Index into NetworkData::depot_location_indices.
+    /// Index into NetworkData::depots.
     pub depot_idx: usize,
     /// Earliest the event can start (= previous tour finish time).
     pub earliest_start: f64,
@@ -187,13 +212,14 @@ pub struct SupplyEvent {
 // -----------------------------------------------------------------------------
 
 /// Objective function variant. Mirrors the Python objective class hierarchy
-/// in src_new/optimization/objective.py, but as a data enum, enabling
+/// in dbnsga/optimization/objective.py, but as a data enum, enabling
 /// zero-cost dispatch in a match expression.
 ///
 /// Daily_Cost_Detailed (tariff-based) is not supported by the Rust core.
 #[derive(Clone, Debug)]
 pub enum ObjectiveKind {
-    /// NPV of acquisition + annual maintenance + disposal for all assets.
+    /// NPV of acquisition + annual maintenance for the whole fleet,
+    /// reserves included.
     /// Mirrors Python's Capital_Cost.
     Capital {
         discount_rate: f64,
@@ -204,28 +230,21 @@ pub enum ObjectiveKind {
         schedules_per_period: f64,
         discount_rate: f64,
     },
-    /// Fraction of the fleet (across all depots) whose vehicle type is in
-    /// `included`. Mirrors Python's Minimize_Fleet_Portion.
+    /// Fraction of the whole fleet (reserves included) whose vehicle type is
+    /// in `included`. Mirrors Python's Minimize_Fleet_Portion.
     FleetPortion {
         included: Vec<usize>,
     },
-    /// Capital_Cost + Operational_Cost, plus optional stacking depot capacity
-    /// pricing tiers. Mirrors Python's Total_Cost.
-    ///
-    /// depot_capacity_pricing[depot_idx] is a list of (threshold, price)
-    /// tiers for that depot; a depot's vehicle count reaching a tier's
-    /// threshold adds that tier's price (tiers stack). Empty inner list
-    /// means no pricing configured for that depot.
+    /// Capital_Cost + Operational_Cost. Mirrors Python's Total_Cost.
     TotalCost {
         schedules_per_period: f64,
         discount_rate: f64,
-        depot_capacity_pricing: Vec<Vec<(usize, f64)>>,
     },
 }
 
 /// Active constraint configuration for a run.
 ///
-/// Mirrors Python's penalty-based constraints (src_new/optimization/constraint.py):
+/// Mirrors Python's penalty-based constraints (dbnsga/optimization/constraint.py):
 /// each violated constraint adds its `penalty` to Solution.penalty, and
 /// solutions are ranked in groups of equal penalty (lowest penalty first).
 #[derive(Clone, Debug)]
@@ -238,18 +257,12 @@ pub struct ConstraintConfig {
     pub fleet_portion_min: f64,
     /// Penalty added when the fleet portion is below fleet_portion_min.
     pub fleet_portion_penalty: f64,
-    /// Maximum number of ports per depot (indexed by depot_idx).
-    /// usize::MAX means no limit (mirrors Python's np.inf default).
-    /// Empty vec means Port_Limit constraint is disabled.
-    pub port_limits: Vec<usize>,
-    /// Penalty added once per depot whose port count exceeds its limit.
-    pub port_limit_penalty: f64,
-    /// Maximum number of vehicles per depot (indexed by depot_idx).
-    /// usize::MAX means no limit (mirrors Python's np.inf default).
-    /// Empty vec means Lot_Size_Limit constraint is disabled.
-    pub lot_size_limits: Vec<usize>,
-    /// Penalty added once per depot whose vehicle count exceeds its limit.
-    pub lot_size_limit_penalty: f64,
+    /// True if a Depot_Capacity constraint is present.
+    pub depot_capacity_active: bool,
+    /// Penalty added once per depot whose fleet vehicles (reserves included)
+    /// take more space than its vehicle_capacity, and once more if its fleet
+    /// ports take more space than its port_capacity.
+    pub depot_capacity_penalty: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -291,12 +304,12 @@ pub struct NetworkData {
     pub n_locations: usize,
 
     // --- Depot configuration ---
-    /// Location indices (into the flat location array) that correspond to depots.
+    /// Depots, indexed by depot_idx (the order of Python's network.depots).
     /// Any successor value >= n_trips is the single "return to depot" sentinel —
     /// the actual depot is determined by voting on the depot gene array.
-    pub depot_location_indices: Vec<usize>,
+    pub depots: Vec<Depot>,
     pub n_depots: usize,
-    /// Depot sampling weights (location attribute `probability`, default 1.0).
+    /// Depot sampling weights (Depot.probability, default 1.0).
     /// Mirrors Python's Network.depot_probabilities. Not normalised —
     /// weighted sampling normalises internally. Used by mutate() only;
     /// generate_solution() draws Dirichlet depot weights instead.
@@ -373,6 +386,16 @@ impl NetworkData {
     }
 }
 
+/// Number of items of each type in a fleet listed by depot
+/// (fleet[depot_idx] = type index of each item).
+pub fn type_counts(fleet: &[Vec<usize>], n_types: usize) -> Vec<usize> {
+    let mut counts = vec![0usize; n_types];
+    for &type_idx in fleet.iter().flatten() {
+        counts[type_idx] += 1;
+    }
+    counts
+}
+
 // -----------------------------------------------------------------------------
 // Solution (the GA individual)
 // -----------------------------------------------------------------------------
@@ -401,7 +424,7 @@ pub struct Solution {
     /// supply_type[trip_idx] = index into NetworkData::supply_types.
     pub supply_type: Vec<usize>,
 
-    /// depot[trip_idx] = index into NetworkData::depot_location_indices.
+    /// depot[trip_idx] = index into NetworkData::depots.
     pub depot: Vec<usize>,
 
     // --- Evaluation state ---
@@ -432,6 +455,15 @@ pub struct Solution {
     /// ports[depot_idx] = list of supply_type indices, one per port instance.
     pub ports: Vec<Vec<usize>>,
 
+    /// Whole fleet: the vehicles and ports above plus the reserves, by depot.
+    /// Mirrors Python's Solution.fleet. Costs and constraints use these.
+    pub fleet_vehicles: Vec<Vec<usize>>,
+    pub fleet_ports: Vec<Vec<usize>>,
+
+    /// Reserves only, by depot. Mirrors Python's Solution.reserve_fleet.
+    pub reserve_vehicles: Vec<Vec<usize>>,
+    pub reserve_ports: Vec<Vec<usize>>,
+
     /// All scheduled tours for this solution.
     pub tours: Vec<Tour>,
 
@@ -454,6 +486,10 @@ impl Solution {
             age:           0,
             vehicles:      vec![Vec::new(); n_depots],
             ports:         vec![Vec::new(); n_depots],
+            fleet_vehicles:   vec![Vec::new(); n_depots],
+            fleet_ports:      vec![Vec::new(); n_depots],
+            reserve_vehicles: vec![Vec::new(); n_depots],
+            reserve_ports:    vec![Vec::new(); n_depots],
             tours:         Vec::new(),
             supply_events: Vec::new(),
         }
@@ -494,7 +530,32 @@ impl Solution {
         for p in &mut self.ports {
             p.clear();
         }
+        for list in self.fleet_vehicles.iter_mut()
+            .chain(self.fleet_ports.iter_mut())
+            .chain(self.reserve_vehicles.iter_mut())
+            .chain(self.reserve_ports.iter_mut())
+        {
+            list.clear();
+        }
         self.tours.clear();
         self.supply_events.clear();
     }
+}
+
+// -----------------------------------------------------------------------------
+// Depot space
+// -----------------------------------------------------------------------------
+
+/// Space taken by a list of vehicle type indices: the sum of their sizes, in
+/// list order.
+pub fn vehicle_space(data: &NetworkData, vehicle_types: &[usize]) -> f64 {
+    vehicle_types.iter()
+        .fold(0.0, |space, &vt_idx| space + data.vehicle_types[vt_idx].size)
+}
+
+/// Space taken by a list of supply type indices: the sum of their sizes, in
+/// list order.
+pub fn port_space(data: &NetworkData, supply_types: &[usize]) -> f64 {
+    supply_types.iter()
+        .fold(0.0, |space, &st_idx| space + data.supply_types[st_idx].size)
 }

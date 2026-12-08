@@ -1,0 +1,137 @@
+--- a/dbnsga/rust_bridge.py	2026-12-07 17:44:06.074492320 -0800
++++ b/dbnsga/rust_bridge.py	2026-12-07 17:44:06.095492214 -0800
+@@ -51,9 +51,7 @@
+ }
+ 
+ # Constraint classes supported by the Rust core
+-_SUPPORTED_CONSTRAINTS = ('Fleet_Portion', 'Port_Limit', 'Lot_Size_Limit')
+-
+-_NO_LIMIT = 2**63 - 1  # maps to usize::MAX in Rust
++_SUPPORTED_CONSTRAINTS = ('Fleet_Portion', 'Depot_Capacity')
+ 
+ def _objective_params(obj):
+     """Extract numeric parameters from a Python objective instance."""
+@@ -162,7 +160,7 @@
+     adj_targets = np.array(adj_target_list, dtype=np.int64)
+ 
+     # -----------------------------------------------------------------------
+-    # 6. Depots: location index, sampling weight and capacity price tiers
++    # 6. Depots: location index, sampling weight and vehicle / port capacity
+     #    network.depot_names order defines depot_idx (0, 1, ...) used in Rust.
+     # -----------------------------------------------------------------------
+     depot_names = list(network.depot_names)
+@@ -172,14 +170,12 @@
+     depot_probabilities = np.array(
+         [network.depot_probabilities[d] for d in depot_names], dtype=np.float64,
+     )
+-    depot_vehicle_capacity_costs = [
+-        [(int(t), float(p)) for t, p in network.depots[d].vehicle_capacity_cost]
+-        for d in depot_names
+-    ]
+-    depot_port_capacity_costs = [
+-        [(int(t), float(p)) for t, p in network.depots[d].port_capacity_cost]
+-        for d in depot_names
+-    ]
++    depot_vehicle_capacities = np.array(
++        [network.depots[d].vehicle_capacity for d in depot_names], dtype=np.float64,
++    )
++    depot_port_capacities = np.array(
++        [network.depots[d].port_capacity for d in depot_names], dtype=np.float64,
++    )
+     depot_to_idx = {name: idx for idx, name in enumerate(depot_names)}
+ 
+     # -----------------------------------------------------------------------
+@@ -195,6 +191,7 @@
+     vt_annual_costs      = np.zeros(n_vt, dtype=np.float64)
+     vt_service_periods   = np.zeros(n_vt, dtype=np.int64)
+     vt_operational_costs = np.zeros(n_vt, dtype=np.float64)
++    vt_sizes             = np.zeros(n_vt, dtype=np.float64)
+     vt_supply_type_indices = []  # list[list[int]]
+     vt_probabilities     = np.zeros(n_vt, dtype=np.float64)
+ 
+@@ -209,6 +206,7 @@
+         vt_annual_costs[i]      = vt.annual_cost
+         vt_service_periods[i]   = vt.service_periods
+         vt_operational_costs[i] = vt.operational_cost
++        vt_sizes[i]             = vt.size
+         vt_supply_type_indices.append(
+             [st_name_to_idx[st] for st in vt.supply_types]
+         )
+@@ -227,6 +225,7 @@
+     st_annual_costs      = np.zeros(n_st, dtype=np.float64)
+     st_service_periods   = np.zeros(n_st, dtype=np.int64)
+     st_operational_costs = np.zeros(n_st, dtype=np.float64)
++    st_sizes             = np.zeros(n_st, dtype=np.float64)
+     st_probabilities     = np.zeros(n_st, dtype=np.float64)
+ 
+     for name, i in st_name_to_idx.items():
+@@ -240,6 +239,7 @@
+         st_annual_costs[i]      = st.annual_cost
+         st_service_periods[i]   = st.service_periods
+         st_operational_costs[i] = st.operational_cost
++        st_sizes[i]             = st.size
+         st_probabilities[i]     = float(network.supply_type_probabilities[name])
+ 
+     # -----------------------------------------------------------------------
+@@ -274,10 +274,8 @@
+     fleet_portion_included = []
+     fleet_portion_min      = 0.0
+     fleet_portion_penalty  = 0.0
+-    port_limits            = []
+-    port_limit_penalty     = 0.0
+-    lot_size_limits        = []
+-    lot_size_limit_penalty = 0.0
++    depot_capacity_active  = False
++    depot_capacity_penalty = 0.0
+ 
+     seen_constraints = set()
+ 
+@@ -305,19 +303,9 @@
+             fleet_portion_min     = float(constraint.portion)
+             fleet_portion_penalty = float(constraint.penalty)
+ 
+-        elif class_name == 'Port_Limit':
+-            port_limits = [_NO_LIMIT] * len(depot_names)
+-            for depot_name, limit in constraint.sizes.items():
+-                if depot_name in depot_to_idx and np.isfinite(limit):
+-                    port_limits[depot_to_idx[depot_name]] = int(limit)
+-            port_limit_penalty = float(constraint.penalty)
+-
+-        elif class_name == 'Lot_Size_Limit':
+-            lot_size_limits = [_NO_LIMIT] * len(depot_names)
+-            for depot_name, limit in constraint.sizes.items():
+-                if depot_name in depot_to_idx and np.isfinite(limit):
+-                    lot_size_limits[depot_to_idx[depot_name]] = int(limit)
+-            lot_size_limit_penalty = float(constraint.penalty)
++        elif class_name == 'Depot_Capacity':
++            depot_capacity_active  = True
++            depot_capacity_penalty = float(constraint.penalty)
+ 
+     # -----------------------------------------------------------------------
+     # 11. Construct RustNetwork (crosses PyO3 boundary once)
+@@ -330,21 +318,20 @@
+         duration_matrix, distance_matrix,
+         depot_location_indices,
+         depot_probabilities,
+-        depot_vehicle_capacity_costs, depot_port_capacity_costs,
++        depot_vehicle_capacities, depot_port_capacities,
+         vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_availabilities,
+         vt_fixed_costs, vt_unit_costs, vt_annual_costs,
+-        vt_service_periods, vt_operational_costs, vt_supply_type_indices,
++        vt_service_periods, vt_operational_costs, vt_sizes, vt_supply_type_indices,
+         vt_probabilities,
+         st_resupply_rates, st_operating_times, st_efficiencies, st_availabilities,
+         st_fixed_costs, st_unit_costs, st_annual_costs,
+-        st_service_periods, st_operational_costs,
++        st_service_periods, st_operational_costs, st_sizes,
+         st_probabilities,
+         objective_kinds, objective_params_list, objective_included_types,
+         objective_names,
+         fleet_portion_active, fleet_portion_included,
+         fleet_portion_min, fleet_portion_penalty,
+-        port_limits, port_limit_penalty,
+-        lot_size_limits, lot_size_limit_penalty,
++        depot_capacity_active, depot_capacity_penalty,
+         bool(network.lamarckian),
+     )
+ 

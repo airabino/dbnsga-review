@@ -4,7 +4,7 @@ setup_env.py — One-shot environment bootstrap for vehicle_fleet_opt.
 
 Builds a fresh, local Python venv (default: rust_env/), installs the Python
 dependencies from requirements.txt, and compiles rust_src/ into the
-fleet_opt_core extension via `maturin develop --release` so that both `src`
+fleet_opt_core extension via `maturin develop --release` so that both `dbnsga`
 and `rust_src` are importable.
 
 The venv is intentionally NOT checked into git (see .gitignore) — venvs bake
@@ -107,12 +107,12 @@ def build_rust_extension(venv_dir: Path, python: Path) -> None:
     print("✓ fleet_opt_core built and installed")
 
 def verify(python: Path) -> None:
-    print("Verifying src and fleet_opt_core import cleanly ...")
+    print("Verifying dbnsga and fleet_opt_core import cleanly ...")
     smoke_test = (
         "import sys, unittest.mock; "
         "sys.modules['cvxpy'] = unittest.mock.MagicMock(); "
         "import fleet_opt_core; "
-        "import src; "
+        "import dbnsga; "
         "print('fleet_opt_core:', fleet_opt_core.__file__)"
     )
     result = subprocess.run(
@@ -122,7 +122,7 @@ def verify(python: Path) -> None:
     if result.returncode != 0:
         fail(f"Verification failed:\n{result.stdout}\n{result.stderr}")
     print(result.stdout.strip())
-    print("✓ src and rust_src (fleet_opt_core) import successfully")
+    print("✓ dbnsga and rust_src (fleet_opt_core) import successfully")
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)

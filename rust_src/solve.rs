@@ -15,10 +15,11 @@
 //   3. assign_vehicles     — assign physical vehicles
 //   4. build_supply_events — derive inter-tour charging/fueling events
 //   5. assign_ports        — assign charging ports
+//   6. assign_fleet        — add reserve vehicles and ports to the fleet
 //
 // Mirrors Python's Solution.solve() → _tours / _voting (incl. _tour_information)
-// / _vehicle_assignment / _supply_events / _port_assignment pipeline
-// in src_new/optimization/solution.py.
+// / _vehicle_assignment / _supply_events / _port_assignment / _fleet pipeline
+// in dbnsga/optimization/solution.py.
 // =============================================================================
 
 use std::cmp::Reverse;
@@ -80,6 +81,9 @@ pub fn solve(data: &NetworkData, solution: &mut Solution) {
 
     // Stage 5: assign charging ports
     let supply_events = assign_ports(data, solution, supply_events);
+
+    // Stage 6: whole fleet, with reserves
+    assign_fleet(data, solution);
 
     solution.tours = tours;
     solution.supply_events = supply_events;
@@ -307,7 +311,7 @@ pub(crate) fn compute_tour_info(data: &NetworkData, tour: &mut Tour) {
     let n = tour.trips.len();
     debug_assert!(n >= 1, "tour must have at least 1 trip");
 
-    let depot_loc      = data.depot_location_indices[tour.depot_idx];
+    let depot_loc      = data.depots[tour.depot_idx].location_idx;
     let first_trip_idx = tour.trips[0];
     let last_trip_idx  = tour.trips[n - 1];
 
@@ -558,4 +562,96 @@ fn assign_ports(
     }
 
     events
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6 — assign_fleet
+//
+// The whole fleet is the vehicles and ports assigned above plus reserves.
+// Each type needs ceil(count × (1 − availability)) reserves, counted across
+// the network. Types are taken in the order they first appear in
+// Solution.vehicles / ports (depots in order, then items in order), as
+// Python's dict of counts.
+//
+// Reserves are placed one at a time at the depot with the most free space
+// (capacity minus the sizes already there, which may be negative); ties go to
+// the first depot, as np.argmax. Space starts from the working vehicles and
+// ports, and each reserve's size is added where it is placed.
+//
+// Sets solution.fleet_* and solution.reserve_*.
+// Mirrors Python's Solution._fleet().
+// ---------------------------------------------------------------------------
+
+fn assign_fleet(data: &NetworkData, solution: &mut Solution) {
+    solution.fleet_vehicles.clone_from(&solution.vehicles);
+    solution.fleet_ports.clone_from(&solution.ports);
+
+    // Vehicles
+    let mut space: Vec<f64> = solution.vehicles.iter()
+        .map(|vehicles| vehicle_space(data, vehicles))
+        .collect();
+    let vehicle_reserves = reserves(
+        &solution.vehicles,
+        data.vehicle_types.iter().map(|vt| vt.availability),
+    );
+    for vt_idx in vehicle_reserves {
+        let depot_idx = roomiest_depot(data.depots.iter().map(|d| d.vehicle_capacity), &space);
+        solution.fleet_vehicles[depot_idx].push(vt_idx);
+        solution.reserve_vehicles[depot_idx].push(vt_idx);
+        space[depot_idx] += data.vehicle_types[vt_idx].size;
+    }
+
+    // Ports
+    let mut space: Vec<f64> = solution.ports.iter()
+        .map(|ports| port_space(data, ports))
+        .collect();
+    let port_reserves = reserves(
+        &solution.ports,
+        data.supply_types.iter().map(|st| st.availability),
+    );
+    for st_idx in port_reserves {
+        let depot_idx = roomiest_depot(data.depots.iter().map(|d| d.port_capacity), &space);
+        solution.fleet_ports[depot_idx].push(st_idx);
+        solution.reserve_ports[depot_idx].push(st_idx);
+        space[depot_idx] += data.supply_types[st_idx].size;
+    }
+}
+
+/// Reserve items needed, one entry per item. Types are listed in the order
+/// they first appear in `assigned` (depots in order, then items in order).
+/// `assigned[depot_idx]` lists the type index of each item at that depot.
+fn reserves<I: Iterator<Item = f64>>(assigned: &[Vec<usize>], availabilities: I) -> Vec<usize> {
+    let availabilities: Vec<f64> = availabilities.collect();
+
+    let mut counts = vec![0usize; availabilities.len()];
+    let mut order: Vec<usize> = Vec::new();
+    for &type_idx in assigned.iter().flatten() {
+        if counts[type_idx] == 0 {
+            order.push(type_idx);
+        }
+        counts[type_idx] += 1;
+    }
+
+    let mut items = Vec::new();
+    for type_idx in order {
+        let reserve = (counts[type_idx] as f64 * (1.0 - availabilities[type_idx])).ceil() as usize;
+        items.extend(std::iter::repeat(type_idx).take(reserve));
+    }
+    items
+}
+
+/// Depot with the most free space (capacity − space used). Ties go to the
+/// first depot, as np.argmax.
+fn roomiest_depot<I: Iterator<Item = f64>>(capacities: I, space: &[f64]) -> usize {
+    let mut best = 0;
+    let mut best_free = f64::NEG_INFINITY;
+
+    for (depot_idx, (capacity, &used)) in capacities.zip(space).enumerate() {
+        let free = capacity - used;
+        if depot_idx == 0 || free > best_free {
+            best = depot_idx;
+            best_free = free;
+        }
+    }
+    best
 }

@@ -357,6 +357,12 @@ class Solution():
             'age': deepcopy(self.age),
             'fitness': deepcopy(self.fitness),
             'penalty': deepcopy(self.penalty),
+            'vehicle_counts': dict(
+                Counter([vi for d, v in self.fleet['vehicles'].items() for vi in v])
+                ),
+            'port_counts': dict(
+                Counter([vi for d, v in self.fleet['ports'].items() for vi in v])
+                ),
         }
 
         return output
@@ -1086,61 +1092,58 @@ class Solution():
     
     def _fleet(self, network):
 
+        # Active vehicle and port types assigned to depots
         fleet = {
-            'vehicles': {d: [] for d in network.depot_names},
-            'ports': {d: [] for d in network.depot_names},
+            'vehicles': {d: [v.type for v in self.vehicles[d]] \
+                for d in network.depot_names},
+            'ports': {d: [v.type for v in self.ports[d]] for d in network.depot_names},
             }
-        # reserve_fleet = {
-        #     'vehicles': [],
-        #     'ports': [],
-        #     }
+
+        # Space allocated at each depot
+        space = {
+            'vehicles': {d: sum([v.size for v in self.vehicles[d]]) \
+                for d in network.depot_names},
+            'ports': {d: sum([v.size for v in self.ports[d]]) \
+                for d in network.depot_names},
+        }
 
         reserve_vehicles = []
         reserve_ports = []
 
-        vehicle_type_counts = defaultdict(lambda: defaultdict(int))
+        vehicle_type_counts = defaultdict(int)
 
         for depot, vehicles in self.vehicles.items():
             for vehicle in vehicles:
 
-                vehicle_type_counts[depot][vehicle.type] += 1
+                vehicle_type_counts[vehicle.type] += 1
 
-        for depot, counts in vehicle_type_counts.items():
-            for vehicle_type, count in counts.items():
+        for vehicle_type, count in vehicle_type_counts.items():
 
-                vehicle_type_obj = network.vehicle_types[vehicle_type]
+            vehicle_type_obj = network.vehicle_types[vehicle_type]
 
-                reserve = int(np.ceil(
-                    count * (1 - vehicle_type_obj.availability)
-                    ))
+            reserve = int(np.ceil(
+                count * (1 - vehicle_type_obj.availability)
+                ))
 
-                fleet['vehicles'][depot].extend([vehicle_type for _ in range(count)])
-                reserve_vehicles.extend(
-                    [vehicle_type for _ in range(reserve)]
-                    )
+            reserve_vehicles.extend([vehicle_type for _ in range(reserve)])
 
-        port_type_counts = defaultdict(lambda: defaultdict(int))
+        port_type_counts = defaultdict(int)
 
         for depot, ports in self.ports.items():
             for port in ports:
 
-                port_type_counts[depot][port.type] += 1
+                port_type_counts[port.type] += 1
 
-        for depot, counts in port_type_counts.items():
-            for port_type, count in counts.items():
+        for port_type, count in port_type_counts.items():
 
-                port_type_obj = network.supply_types[port_type]
+            port_type_obj = network.supply_types[port_type]
 
-                reserve = int(np.ceil(
-                    count * (1 - port_type_obj.availability)
-                    ))
+            reserve = int(np.ceil(
+                count * (1 - port_type_obj.availability)
+                ))
 
-                fleet['ports'][depot].extend([port_type for _ in range(count)])
-                reserve_ports.extend(
-                    [port_type for _ in range(reserve)]
-                    )
+            reserve_ports.extend([port_type for _ in range(reserve)])
 
-        
         # Greedy allocation of the reserves
         counts = {
             'vehicles': {d: len(v) for d, v in fleet['vehicles'].items()},
@@ -1153,29 +1156,33 @@ class Solution():
 
         for vehicle in reserve_vehicles:
 
-            depot_costs = [
-                network.depots[v].next_vehicle_cost(counts['vehicles'][v]) \
-                for v in network.depot_names
+            vehicle_size = network.vehicle_types[vehicle].size
+
+            available_space = [
+                network.depots[d].vehicle_capacity - s for \
+                d, s in space['vehicles'].items()
                 ]
 
-            depot = network.depot_names[np.argmin(depot_costs)]
+            depot = network.depot_names[np.argmax(available_space)]
 
             fleet['vehicles'][depot].append(vehicle)
             reserve_fleet['vehicles'][depot].append(vehicle)
-            counts['vehicles'][depot] += 1
+            space['vehicles'][depot] += vehicle_size
 
         for port in reserve_ports:
 
-            depot_costs = [
-                network.depots[v].next_port_cost(counts['ports'][v]) \
-                for v in network.depot_names
+            port_size = network.supply_types[port].size
+
+            available_space = [
+                network.depots[d].port_capacity - s for \
+                d, s in space['ports'].items()
                 ]
 
-            depot = network.depot_names[np.argmin(depot_costs)]
+            depot = network.depot_names[np.argmax(available_space)]
 
             fleet['ports'][depot].append(port)
             reserve_fleet['ports'][depot].append(port)
-            counts['ports'][depot] += 1
+            space['ports'][depot] += port_size
 
         return fleet, reserve_fleet
 

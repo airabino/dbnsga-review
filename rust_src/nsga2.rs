@@ -7,7 +7,7 @@
 // Initialization (cold_start here; hot starts are built in network.rs) is
 // separate from optimization: optimize() takes the initial population.
 //
-// Mirrors src_new/optimization/network.py: cold_start / optimize /
+// Mirrors dbnsga/optimization/network.py: cold_start / optimize /
 // cull_identical / evaluate_population / rank_population / cull_population /
 // cross_population / mutate_population / compute_hypervolume.
 // =============================================================================
@@ -561,6 +561,12 @@ pub struct SolutionStats {
     pub fitness: Vec<f64>,
     pub penalty: f64,
     pub feasible: bool,
+    /// Whole-fleet count of each vehicle type, reserves included, indexed by
+    /// vehicle type (Python: Solution.statistics()['vehicle_counts']).
+    pub vehicle_counts: Vec<usize>,
+    /// Whole-fleet count of each supply type, reserves included, indexed by
+    /// supply type (Python: Solution.statistics()['port_counts']).
+    pub port_counts: Vec<usize>,
 }
 
 /// Per-generation snapshot: one SolutionStats per individual in the population.
@@ -574,7 +580,7 @@ pub struct GenerationStats {
 
 impl GenerationStats {
     /// Capture a snapshot of the current population.
-    fn capture(generation: usize, population: &[Solution]) -> Self {
+    fn capture(data: &NetworkData, generation: usize, population: &[Solution]) -> Self {
         GenerationStats {
             generation,
             stats: population.iter().map(|sol| SolutionStats {
@@ -583,6 +589,8 @@ impl GenerationStats {
                 fitness: sol.fitness.clone(),
                 penalty: sol.penalty,
                 feasible: sol.feasible,
+                vehicle_counts: type_counts(&sol.fleet_vehicles, data.n_vehicle_types),
+                port_counts: type_counts(&sol.fleet_ports, data.n_supply_types),
             }).collect(),
         }
     }
@@ -646,7 +654,7 @@ pub fn optimize<R: Rng>(
     // ---- generation history ------------------------------------------------
     let mut generation_stats: Vec<GenerationStats> = Vec::new();
     if store {
-        generation_stats.push(GenerationStats::capture(0, &population));
+        generation_stats.push(GenerationStats::capture(data, 0, &population));
     }
 
     // ---- generation loop ---------------------------------------------------
@@ -731,7 +739,7 @@ pub fn optimize<R: Rng>(
 
         // Mirrors Python: if store and (idx + 1) % store_interval == 0
         if store && (idx + 1) % store_interval == 0 {
-            generation_stats.push(GenerationStats::capture(idx + 1, &population));
+            generation_stats.push(GenerationStats::capture(data, idx + 1, &population));
         }
 
         // Mirrors Python's early termination: once idx >= min_iter, if the

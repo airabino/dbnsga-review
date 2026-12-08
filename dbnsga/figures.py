@@ -218,6 +218,20 @@ def vehicles_scatter_pie(ax, population, **kwargs):
     }
 
     _ = scatter_pie(ax, x * xscale, y * yscale, pl, s, **kw)
+
+    pt = pl.sum(axis=1)
+
+    _ = ax.text(
+        x.min() * xscale, y.min() * yscale,
+        f"Largest: {pt.max()}\nSmallest: {pt.min()}",
+        bbox = {
+        'facecolor': 'white', 'alpha': .8, 'edgecolor': '0.8',
+        'boxstyle': "round,pad=0.3,rounding_size=0.2"
+        }
+        )
+
+    _ = ax.legend()
+    _ = ax.grid(ls='--')
     
     return ax
 
@@ -277,5 +291,19 @@ def ports_scatter_pie(ax, population, **kwargs):
     }
 
     _ = scatter_pie(ax, x * xscale, y * yscale, pl, s, **kw)
+
+    pt = pl.sum(axis=1)
+
+    _ = ax.text(
+        x.min() * xscale, y.min() * yscale,
+        f"Largest: {pt.max()}\nSmallest: {pt.min()}",
+        bbox = {
+        'facecolor': 'white', 'alpha': .8, 'edgecolor': '0.8',
+        'boxstyle': "round,pad=0.3,rounding_size=0.2"
+        }
+        )
+
+    _ = ax.legend()
+    _ = ax.grid(ls='--')
     
     return ax

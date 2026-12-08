@@ -1,7 +1,7 @@
 // =============================================================================
 // progress.rs — progress file for the visual progress tracker.
 //
-// Appends one JSON line per generation to a file that progress.py (src_new)
+// Appends one JSON line per generation to a file that progress.py (dbnsga)
 // reads and displays. Python's Network.optimize() writes the same format
 // through progress.py's ProgressWriter; keep the two in step:
 //

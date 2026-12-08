@@ -1,0 +1,6 @@
+Powertrain,Example model,Purchase Cost [$],Annual Recurring Costs [$],Energy Storage Capacity [kWh],Charging/Fueling Rate [kW],Energy Consumption [kWh/km],Availability Rate [%]
+Short-range BEV,"New Flyer Xcelsior CHARGE NG (XE40), 440 kWh",1201872,53028,440,150,1.25,73
+Medium-range BEV,"New Flyer Xcelsior CHARGE NG (XE40), 550 kWh",1264242,53964,550,150,1.27,73
+Long-range BEV,"New Flyer Xcelsior CHARGE NG (XE40), 660 kWh",1326612,54899,660,150,1.28,73
+FCEV,New Flyer Xcelsior CHARGE FC (XHE40),1569126,69037,1250,6249,2.47,68
+ICEV (CNG),New Flyer Xcelsior CNG (XN40),740333,32105,5257,21029,5.55,84

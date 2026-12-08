@@ -7,8 +7,8 @@
 // cold_start() / hot_start() build a RustPopulation, and optimize() runs the
 // full NSGA-II loop from it entirely in Rust.
 //
-// Mirrors src_new/optimization/network.py (Network) on the Rust side; the
-// Python-side conversion lives in rust_bridge.py.
+// Mirrors dbnsga/optimization/network.py (Network) on the Rust side; the
+// Python-side conversion lives in dbnsga/rust_bridge.py.
 // =============================================================================
 
 use pyo3::prelude::*;
@@ -61,20 +61,24 @@ impl RustNetwork {
     /// Location matrices (n_locations × n_locations, row-major f64):
     ///   duration_matrix, distance_matrix
     ///
-    /// depot_location_indices: list[int] — location indices that are depots
-    /// depot_probabilities: f64 array — depot sampling weights (Network.depot_probabilities)
+    /// Depots (one element per depot, in the order of network.depots):
+    ///   depot_location_indices: list[int] — location index of each depot (Depot.location)
+    ///   depot_probabilities: f64 array — depot sampling weights (Depot.probability)
+    ///   depot_vehicle_capacities, depot_port_capacities: f64 arrays — space
+    ///     for vehicles and for ports (Depot.vehicle_capacity,
+    ///     Depot.port_capacity); inf means no limit
     ///
     /// Vehicle type parameters (one element per type, all f64 unless noted):
-    ///   vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_emissions,
-    ///   vt_fixed_costs, vt_unit_costs, vt_annual_costs, vt_disposal_costs,
-    ///   vt_service_periods (i64), vt_operational_costs,
+    ///   vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_availabilities,
+    ///   vt_fixed_costs, vt_unit_costs, vt_annual_costs,
+    ///   vt_service_periods (i64), vt_operational_costs, vt_sizes,
     ///   vt_supply_type_indices: list[list[int]],
     ///   vt_probabilities (Vehicle_Type.probability)
     ///
     /// Supply type parameters (one element per type, all f64 unless noted):
-    ///   st_resupply_rates, st_operating_times, st_efficiencies,
-    ///   st_fixed_costs, st_unit_costs, st_annual_costs, st_disposal_costs,
-    ///   st_service_periods (i64), st_operational_costs, st_emissions,
+    ///   st_resupply_rates, st_operating_times, st_efficiencies, st_availabilities,
+    ///   st_fixed_costs, st_unit_costs, st_annual_costs,
+    ///   st_service_periods (i64), st_operational_costs, st_sizes,
     ///   st_probabilities (Port_Type.probability)
     ///
     /// Objective configuration:
@@ -82,16 +86,12 @@ impl RustNetwork {
     ///   objective_params: list[dict[str, float]]  — per-objective numeric parameters
     ///   objective_included_types: list[list[int]]  — per-objective vehicle type
     ///     indices; only meaningful for "FleetPortion" (empty list otherwise)
-    ///   objective_depot_capacity_pricing: list[list[list[(int, float)]]]  — per
-    ///     objective, per depot_idx, list of (threshold, price) tiers; only
-    ///     meaningful for "TotalCost" (empty lists otherwise)
     ///   objective_names: list[str]
     ///
     /// Constraint configuration (penalties are added to Solution.penalty):
     ///   fleet_portion_active: bool, fleet_portion_included: list[int],
     ///   fleet_portion_min: float, fleet_portion_penalty: float
-    ///   port_limits: list[int] (per depot), port_limit_penalty: float
-    ///   lot_size_limits: list[int] (per depot), lot_size_limit_penalty: float
+    ///   depot_capacity_active: bool, depot_capacity_penalty: float
     ///
     /// lamarckian: bool — write voting results back to the genes (Network.lamarckian)
     #[new]
@@ -111,48 +111,47 @@ impl RustNetwork {
         // --- Location matrices ---
         duration_matrix: PyReadonlyArray2<f64>,
         distance_matrix: PyReadonlyArray2<f64>,
-        // --- Depot location indices and sampling weights ---
+        // --- Depots ---
         depot_location_indices: Vec<usize>,
         depot_probabilities:    PyReadonlyArray1<f64>,
+        depot_vehicle_capacities: PyReadonlyArray1<f64>,
+        depot_port_capacities:    PyReadonlyArray1<f64>,
         // --- Vehicle type parameters ---
         vt_energy_capacities:   PyReadonlyArray1<f64>,
         vt_resupply_rates:      PyReadonlyArray1<f64>,
         vt_consumptions:        PyReadonlyArray1<f64>,
-        vt_emissions:           PyReadonlyArray1<f64>,
+        vt_availabilities:      PyReadonlyArray1<f64>,
         vt_fixed_costs:         PyReadonlyArray1<f64>,
         vt_unit_costs:          PyReadonlyArray1<f64>,
         vt_annual_costs:        PyReadonlyArray1<f64>,
-        vt_disposal_costs:      PyReadonlyArray1<f64>,
         vt_service_periods:     PyReadonlyArray1<i64>,
         vt_operational_costs:   PyReadonlyArray1<f64>,
+        vt_sizes:               PyReadonlyArray1<f64>,
         vt_supply_type_indices: Vec<Vec<usize>>,
         vt_probabilities:       PyReadonlyArray1<f64>,
         // --- Supply type parameters ---
         st_resupply_rates:    PyReadonlyArray1<f64>,
         st_operating_times:   PyReadonlyArray1<f64>,
         st_efficiencies:      PyReadonlyArray1<f64>,
+        st_availabilities:    PyReadonlyArray1<f64>,
         st_fixed_costs:       PyReadonlyArray1<f64>,
         st_unit_costs:        PyReadonlyArray1<f64>,
         st_annual_costs:      PyReadonlyArray1<f64>,
-        st_disposal_costs:    PyReadonlyArray1<f64>,
         st_service_periods:   PyReadonlyArray1<i64>,
         st_operational_costs: PyReadonlyArray1<f64>,
-        st_emissions:         PyReadonlyArray1<f64>,
+        st_sizes:             PyReadonlyArray1<f64>,
         st_probabilities:     PyReadonlyArray1<f64>,
         // --- Objective and constraint configuration ---
         objective_kinds:  Vec<String>,
         objective_params: Vec<HashMap<String, f64>>,
         objective_included_types: Vec<Vec<usize>>,
-        objective_depot_capacity_pricing: Vec<Vec<Vec<(usize, f64)>>>,
         objective_names:  Vec<String>,
         fleet_portion_active:   bool,
         fleet_portion_included: Vec<usize>,
         fleet_portion_min:      f64,
         fleet_portion_penalty:  f64,
-        port_limits:            Vec<usize>,
-        port_limit_penalty:     f64,
-        lot_size_limits:        Vec<usize>,
-        lot_size_limit_penalty: f64,
+        depot_capacity_active:  bool,
+        depot_capacity_penalty: f64,
         // --- Solver behaviour ---
         lamarckian: bool,
     ) -> PyResult<Self> {
@@ -243,6 +242,27 @@ impl RustNetwork {
                 "depot_probabilities must be non-negative and not all zero."
             ));
         }
+        let vehicle_capacities = depot_vehicle_capacities.as_slice()?;
+        let port_capacities    = depot_port_capacities.as_slice()?;
+        if vehicle_capacities.len() != n_depots || port_capacities.len() != n_depots {
+            return Err(PyValueError::new_err(
+                "depot_vehicle_capacities / depot_port_capacities must have one entry per depot."
+            ));
+        }
+
+        if let Some(&bad) = depot_location_indices.iter().find(|&&loc| loc >= n_locations) {
+            return Err(PyValueError::new_err(format!(
+                "depot location index {} is out of range for {} locations", bad, n_locations
+            )));
+        }
+
+        let depots: Vec<Depot> = (0..n_depots)
+            .map(|i| Depot {
+                location_idx:     depot_location_indices[i],
+                vehicle_capacity: vehicle_capacities[i],
+                port_capacity:    port_capacities[i],
+            })
+            .collect();
 
         // -----------------------------------------------------------------
         // Vehicle types
@@ -250,17 +270,22 @@ impl RustNetwork {
         let vc  = vt_energy_capacities.as_slice()?;
         let vr  = vt_resupply_rates.as_slice()?;
         let vco = vt_consumptions.as_slice()?;
-        let ve  = vt_emissions.as_slice()?;
+        let vav = vt_availabilities.as_slice()?;
         let vfc = vt_fixed_costs.as_slice()?;
         let vuc = vt_unit_costs.as_slice()?;
         let vac = vt_annual_costs.as_slice()?;
-        let vdc = vt_disposal_costs.as_slice()?;
         let vsp = vt_service_periods.as_slice()?;
         let voc = vt_operational_costs.as_slice()?;
+        let vsz = vt_sizes.as_slice()?;
 
         let n_vehicle_types = vc.len();
         let n_supply_types  = st_resupply_rates.as_slice()?.len();
 
+        if vsz.len() != n_vehicle_types {
+            return Err(PyValueError::new_err(
+                "vt_sizes must have one entry per vehicle type."
+            ));
+        }
         if vt_supply_type_indices.len() != n_vehicle_types {
             return Err(PyValueError::new_err(
                 "vt_supply_type_indices must have one entry per vehicle type."
@@ -282,13 +307,13 @@ impl RustNetwork {
                 energy_capacity:      vc[i],
                 resupply_rate:        vr[i],
                 consumption:          vco[i],
-                emissions:            ve[i],
+                availability:         vav[i],
                 fixed_cost:           vfc[i],
                 unit_cost:            vuc[i],
                 annual_cost:          vac[i],
-                disposal_cost:        vdc[i],
                 service_periods:      vsp[i] as usize,
                 operational_cost:     voc[i],
+                size:                 vsz[i],
                 supply_type_indices:  vt_supply_type_indices[i].clone(),
             })
             .collect();
@@ -320,30 +345,47 @@ impl RustNetwork {
         let sr  = st_resupply_rates.as_slice()?;
         let sot = st_operating_times.as_slice()?;
         let se  = st_efficiencies.as_slice()?;
+        let sav = st_availabilities.as_slice()?;
         let sfc = st_fixed_costs.as_slice()?;
         let suc = st_unit_costs.as_slice()?;
         let sac = st_annual_costs.as_slice()?;
-        let sdc = st_disposal_costs.as_slice()?;
         let ssp = st_service_periods.as_slice()?;
         let soc = st_operational_costs.as_slice()?;
-        let sem = st_emissions.as_slice()?;
+        let ssz = st_sizes.as_slice()?;
+
+        if ssz.len() != n_supply_types {
+            return Err(PyValueError::new_err(
+                "st_sizes must have one entry per supply type."
+            ));
+        }
 
         let supply_types: Vec<PortType> = (0..n_supply_types)
             .map(|i| PortType {
                 resupply_rate:    sr[i],
                 operating_time:   sot[i],
                 efficiency:       se[i],
+                availability:     sav[i],
                 fixed_cost:       sfc[i],
                 unit_cost:        suc[i],
                 annual_cost:      sac[i],
-                disposal_cost:    sdc[i],
                 service_periods:  ssp[i] as usize,
                 operational_cost: soc[i],
-                emissions:        sem[i],
+                size:             ssz[i],
             })
             .collect();
 
         let st_probabilities: Vec<f64> = st_probabilities.as_slice()?.to_vec();
+
+        let availabilities = vehicle_types.iter().map(|vt| vt.availability)
+            .chain(supply_types.iter().map(|st| st.availability));
+        for availability in availabilities {
+            if !(availability > 0.0 && availability <= 1.0) {
+                return Err(PyValueError::new_err(format!(
+                    "Vehicle and supply type availability must be in (0, 1]; got {}.",
+                    availability
+                )));
+            }
+        }
 
         if vt_probabilities.len() != n_vehicle_types || st_probabilities.len() != n_supply_types {
             return Err(PyValueError::new_err(
@@ -357,12 +399,11 @@ impl RustNetwork {
         let n_objectives = objective_kinds.len();
         if objective_params.len() != n_objectives
             || objective_included_types.len() != n_objectives
-            || objective_depot_capacity_pricing.len() != n_objectives
             || objective_names.len() != n_objectives
         {
             return Err(PyValueError::new_err(
-                "objective_kinds, objective_params, objective_included_types, \
-                 objective_depot_capacity_pricing and objective_names must have equal lengths."
+                "objective_kinds, objective_params, objective_included_types \
+                 and objective_names must have equal lengths."
             ));
         }
 
@@ -370,10 +411,7 @@ impl RustNetwork {
             .iter()
             .zip(objective_params.iter())
             .zip(objective_included_types.iter())
-            .zip(objective_depot_capacity_pricing.iter())
-            .map(|(((kind, params), included), depot_capacity_pricing)| {
-                parse_objective(kind, params, included, depot_capacity_pricing)
-            })
+            .map(|((kind, params), included)| parse_objective(kind, params, included))
             .collect::<PyResult<Vec<_>>>()?;
 
         if objectives.is_empty() {
@@ -385,23 +423,13 @@ impl RustNetwork {
         // -----------------------------------------------------------------
         // Constraints
         // -----------------------------------------------------------------
-        if (!port_limits.is_empty() && port_limits.len() != n_depots)
-            || (!lot_size_limits.is_empty() && lot_size_limits.len() != n_depots)
-        {
-            return Err(PyValueError::new_err(
-                "port_limits / lot_size_limits must be empty or have one entry per depot."
-            ));
-        }
-
         let constraints = ConstraintConfig {
             fleet_portion_active,
             fleet_portion_included,
             fleet_portion_min,
             fleet_portion_penalty,
-            port_limits,
-            port_limit_penalty,
-            lot_size_limits,
-            lot_size_limit_penalty,
+            depot_capacity_active,
+            depot_capacity_penalty,
         };
 
         // -----------------------------------------------------------------
@@ -416,7 +444,7 @@ impl RustNetwork {
             duration_matrix: duration_matrix_flat,
             distance_matrix: distance_matrix_flat,
             n_locations,
-            depot_location_indices,
+            depots,
             n_depots,
             depot_probabilities,
             vehicle_types,
@@ -448,8 +476,7 @@ impl RustNetwork {
     pub fn n_constraints(&self) -> usize {
         let constraints = &self.data.constraints;
         usize::from(constraints.fleet_portion_active)
-            + usize::from(!constraints.port_limits.is_empty())
-            + usize::from(!constraints.lot_size_limits.is_empty())
+            + usize::from(constraints.depot_capacity_active)
     }
     pub fn lamarckian(&self) -> bool        { self.data.lamarckian }
 
@@ -517,8 +544,9 @@ impl RustNetwork {
     //   fitness        : list[float]
     //   n_tours        : int
     //   n_supply_events: int
-    //   n_vehicles     : list[int]  — vehicle count per depot
-    //   n_ports        : list[int]  — port count per depot
+    //   n_vehicles     : list[int]  — vehicle count per depot, reserves excluded
+    //   n_ports        : list[int]  — port count per depot, reserves excluded
+    //   fleet, reserve_fleet : dict — see fleet_object()
     //   tour_trips     : list[list[int]]
     //   tour_depots, tour_vehicle_types, tour_supply_types : list[int]
     //   tour_starts, tour_finishes, tour_distances, tour_energies : list[float]
@@ -560,6 +588,8 @@ impl RustNetwork {
         let n_ports:    Vec<usize> = sol.ports.iter().map(|p| p.len()).collect();
         out.insert("n_vehicles".into(), n_vehicles.to_object(py));
         out.insert("n_ports".into(),    n_ports.to_object(py));
+        out.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports));
+        out.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports));
 
         let tour_trips:         Vec<Vec<usize>> = sol.tours.iter().map(|t| t.trips.clone()).collect();
         let tour_depots:        Vec<usize> = sol.tours.iter().map(|t| t.depot_idx).collect();
@@ -727,7 +757,9 @@ impl RustNetwork {
     //   population : list[dict] — one dict per individual in the final population:
     //       successors, vehicle_type, supply_type, depot : list[int]
     //       fitness : list[float], penalty : float, feasible : bool,
-    //       rank : int, age : int
+    //       rank : int, age : int,
+    //       fleet, reserve_fleet : {"vehicles": [[int] per depot], "ports": ...}
+    //         — the whole fleet and the reserves alone, as type indices
     //   generations: dict[int, dict[int, dict]] — per-generation statistics
     //     keyed by generation number (0 = initial), each value is a dict
     //     keyed by individual index, each value has:
@@ -736,6 +768,8 @@ impl RustNetwork {
     //       fitness   : dict[str, float]  — objective name → value
     //       penalty   : float
     //       feasible  : bool
+    //       vehicle_counts, port_counts : dict[int, int] — whole-fleet count
+    //         of each type in use, keyed by type index
     // -----------------------------------------------------------------
     #[pyo3(signature = (
         population,
@@ -848,12 +882,17 @@ impl RustNetwork {
             d.insert("rank".into(),         rank_to_object(py, sol.rank));
             d.insert("age".into(),          sol.age.to_object(py));
             d.insert("feasible".into(),     sol.feasible.to_object(py));
+            d.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports));
+            d.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports));
             d
         }).collect();
 
         // --- Serialize generation history ---
-        // Mirrors Python: generations = {gen_idx: {sol_idx: {rank, age, fitness, penalty}}}
+        // Mirrors Python: generations = {gen_idx: {sol_idx: {rank, age, fitness, penalty,
+        // vehicle_counts, port_counts}}}
         // fitness is keyed by objective name (e.g. "Capital Cost") matching Python's Solution.statistics()
+        // vehicle_counts / port_counts are keyed by type index (rust_bridge.optimize
+        // renames them) and, like Python's Counter, list only types in the fleet
         let obj_names = &data.objective_names;
 
         let mut py_generations: HashMap<usize, HashMap<usize, HashMap<String, PyObject>>> = HashMap::new();
@@ -879,6 +918,8 @@ impl RustNetwork {
                     fitness_dict.insert(name, *val);
                 }
                 sol_dict.insert("fitness".into(), fitness_dict.to_object(py));
+                sol_dict.insert("vehicle_counts".into(), counts_object(py, &sol_stats.vehicle_counts));
+                sol_dict.insert("port_counts".into(),    counts_object(py, &sol_stats.port_counts));
 
                 gen_dict.insert(sol_idx, sol_dict);
             }
@@ -982,6 +1023,23 @@ fn genes_from_mapping(item: &Bound<'_, PyAny>) -> PyResult<HashMap<String, Vec<u
     Ok(genes)
 }
 
+/// A fleet as {"vehicles": [[type_idx, ...] per depot], "ports": [...]}
+/// (Python's Solution.fleet / reserve_fleet, with indices in place of names).
+fn fleet_object(py: Python<'_>, vehicles: &[Vec<usize>], ports: &[Vec<usize>]) -> PyObject {
+    let mut fleet: HashMap<&str, &[Vec<usize>]> = HashMap::new();
+    fleet.insert("vehicles", vehicles);
+    fleet.insert("ports", ports);
+    fleet.to_object(py)
+}
+
+/// Counts by type as {type_idx: count}, leaving out types with none.
+fn counts_object(py: Python<'_>, counts: &[usize]) -> PyObject {
+    let counts: HashMap<usize, usize> = counts.iter().copied().enumerate()
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    counts.to_object(py)
+}
+
 /// Unranked solutions are reported to Python as None.
 fn rank_to_object(py: Python<'_>, rank: usize) -> PyObject {
     if rank == usize::MAX {
@@ -1029,7 +1087,6 @@ fn parse_objective(
     kind: &str,
     params: &HashMap<String, f64>,
     included: &[usize],
-    depot_capacity_pricing: &[Vec<(usize, f64)>],
 ) -> PyResult<ObjectiveKind> {
     match kind {
         "Capital" => Ok(ObjectiveKind::Capital {
@@ -1045,7 +1102,6 @@ fn parse_objective(
         "TotalCost" => Ok(ObjectiveKind::TotalCost {
             schedules_per_period: params.get("schedules_per_period").copied().unwrap_or(1.0),
             discount_rate:        params.get("discount_rate").copied().unwrap_or(0.0),
-            depot_capacity_pricing: depot_capacity_pricing.to_vec(),
         }),
         other => Err(PyValueError::new_err(format!(
             "Unknown objective kind '{}'. Valid kinds: Capital, Operational, FleetPortion, TotalCost",

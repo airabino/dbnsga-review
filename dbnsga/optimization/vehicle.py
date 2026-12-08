@@ -16,13 +16,18 @@ class Vehicle_Type():
 		# Energy consumption rate
 		self.consumption = kwargs.get('consumption', 1)
 
+		# Portion ot time that the bust is available
 		self.availability = kwargs.get('availability', 1)
+
+		# Number of type in existing fleet
+		self.owned = kwargs.get('owned', 0)
 
 		# Cost parameters
 		self.fixed_cost = kwargs.get('fixed_cost', 0) # Cost to purchase at least one
 		self.unit_cost = kwargs.get('unit_cost', 0) # Cost per vehicle
 		self.annual_cost = kwargs.get('annual_cost', 0) # Recurring period costs
 		self.service_periods = kwargs.get('service_periods', 1) # Vehicle length of service
+		self.divestment_cost = kwargs.get('divestment_cost', 0)
 
 		# Time-scaling costs (e.g. driver labor) for vehicles based at the depot
 		self.operational_cost = kwargs.get('operational_cost', 0.)

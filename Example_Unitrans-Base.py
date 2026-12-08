@@ -27,25 +27,171 @@ locations - a graph representing the physical cost of traveling between
     trip terminals and depots
 '''
 
-trips = src.graph.graph_from_json('Data/Unitrans/trips.json')
-locations = src.graph.graph_from_json('Data/Unitrans/locations.json')
+trips = src.graph.graph_from_json('Example_Unitrans-Base/Network/trips.json')
+locations = src.graph.graph_from_json(
+    'Example_Unitrans-Base/Network/locations.json'
+)
 
 '''
-Loading vehicles and ports
+Adding depots
 '''
 
-# Loading vehicles
-with open('Example_Unitrans-Base/vehicle_types.json', 'r') as f:
-    
-    vehicles_data = json.load(f)
+depots = {
+    'primary': src.optimization.Depot(
+        location = 'Primary Depot',
+        vehicle_capacity = 48,
+        port_capacity = 15,
+    ),
+    'secondary': src.optimization.Depot(
+        location = 'Secondary Depot',
+        vehicle_capacity = 20,
+        port_capacity = 5,
+    ),
+}
+
+'''
+Adding vehicles
+'''
+vehicles_data = [
+    {
+        "type": "BEV-440",
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
+        "energy_capacity": 440 * 3.6e6,
+        "resupply_rate": 450e3,
+        "consumption": 1.25 * 3.6e6 / 1e3,
+        "fixed_cost": 0,
+        "unit_cost": 1201872.0,
+        "annual_cost": 53028,
+        "service_periods": 18,
+        "operational_cost": 20 / 3.6e3,
+        "availability": 0.73,
+        "probability": 0.33,
+        'size': 1,
+    },
+    {
+        "type": "BEV-550",
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
+        "energy_capacity": 550 * 3.6e6,
+        "resupply_rate": 450e3,
+        "consumption": 1.27 * 3.6e6 / 1e3,
+        "fixed_cost": 0,
+        "unit_cost": 1264242.0,
+        "annual_cost": 53964,
+        "service_periods": 18,
+        "operational_cost": 20 / 3.6e3,
+        "availability": 0.73,
+        "probability": 0.33,
+        'size': 1,
+    },
+    {
+        "type": "BEV-660",
+        "supply_types": ["DC-PLUG", "DC-PANTO"],
+        "energy_capacity": 660 * 3.6e6,
+        "resupply_rate": 450e3,
+        "consumption": 1.28 * 3.6e6 / 1e3,
+        "fixed_cost": 0,
+        "unit_cost": 1326612.0,
+        "annual_cost": 54899,
+        "service_periods": 18,
+        "operational_cost": 20 / 3.6e3,
+        "availability": 0.73,
+        "probability": 0.33,
+        'size': 1,
+    },
+    {
+        "type": "FCEV",
+        "supply_types": ["LH2-PUMP"],
+        "energy_capacity": 1250 * 3.6e6,
+        "resupply_rate": 6249 * 1e3,
+        "consumption": 52.475 * 3.6e6 / 1e3,
+        "fixed_cost": 0,
+        "unit_cost": 1569126,
+        "annual_cost": 69037,
+        "service_periods": 18,
+        "operational_cost": 20 / 3.6e3,
+        "availability": 0.68,
+        "probability": 1,
+        'size': 1,
+    },
+    {
+        "type": "ICEV",
+        "supply_types": ["CNG-PUMP"],
+        "energy_capacity": 5257 * 3.6e6,
+        "resupply_rate": 21029 * 1e3,
+        "consumption": 5.55 * 3.6e6 / 1e3,
+        "fixed_cost": 0,
+        "unit_cost": 740333,
+        "annual_cost": 32105,
+        "service_periods": 18,
+        "operational_cost": 20 / 3.6e3,
+        "availability": 0.84,
+        "probability": 1,
+        'size': 1,
+    }
+]
 
 vehicle_types = {
     v['type']: src.optimization.Vehicle_Type(**v) for v in vehicles_data
 }
 
-with open('Example_Unitrans-Base/supply_types.json', 'r') as f:
-    
-    supply_data = json.load(f)
+'''
+Adding Supply Equipment
+'''
+
+supply_data = [
+    {
+        "type": "DC-PLUG",
+        "resupply_rate": 150e3,
+        "operating_time": 300,
+        "efficiency": .94,
+        "fixed_cost": 178000,
+        "unit_cost": 164500,
+        "annual_cost": 4608,
+        "service_periods": 18,
+        "operational_cost": .35 / 3.6e6,
+        "availability": 0.95,
+        'size': 1,
+    },
+    {
+        "type": "DC-PANTO",
+        "resupply_rate": 450e3,
+        "operating_time": 300,
+        "efficiency": .94,
+        "fixed_cost": 178000,
+        "unit_cost": 727727,
+        "annual_cost": 26602,
+        "service_periods": 18,
+        "operational_cost": .35 / 3.6e6,
+        "availability": 0.95,
+        'size': 1,
+    },
+    {
+        "type": "LH2-PUMP",
+        "resupply_rate": 6500 * 1e3,
+        "operating_time": 300,
+        "efficiency": 1,
+        "fixed_cost": 2895185,
+        "unit_cost": 4008559,
+        "annual_cost": 180385,
+        "service_periods": 18,
+        "operational_cost": 6.50 / 33.3 / 3.6e6,
+        "availability": 0.7,
+        'size': 2,
+    },
+    {
+        "type": "CNG-PUMP",
+        "resupply_rate": 22000 * 1e3,
+        "operating_time": 300,
+        "efficiency": 1,
+        "fixed_cost": 1372500,
+        "unit_cost": 63750,
+        "annual_cost": 2869,
+        "service_periods": 18,
+        "operational_cost": .1 / 3.6e6,
+        "availability": 0.90,
+        'size': 2,
+    }
+]
 
 supply_types = {
     v['type']: src.optimization.Port_Type(**v) for v in supply_data
@@ -58,9 +204,6 @@ Making a Python Network
 objectives = {
     'Total Cost': src.optimization.Total_Cost(
         schedules_per_period = 365,
-        depot_capacity_pricing = {
-            'Secondary Depot': [(1, 10e6), (20, 20e6)]
-        },
     ),
     'ICEV Portion': src.optimization.Minimize_Fleet_Portion(
         included = ['ICEV'],
@@ -68,16 +211,13 @@ objectives = {
 }
 
 constraints = {
-    'Primary Lot Capacity': src.optimization.Lot_Size_Limit(
-        sizes = {
-            'Primary Depot': 20,
-        }
-    ),
+    'Depot Capacity': src.optimization.Depot_Capacity()
 }
 
 kw = {
     'trips': trips,
     'locations': locations,
+    'depots': depots,
     'vehicle_types': vehicle_types,
     'supply_types': supply_types,
     'constraints': constraints,
@@ -92,7 +232,9 @@ Making the Rust Network from the Python network
 '''
 
 rust_net, index_maps = src.rust_bridge.build_rust_network(network)
+print()
 print(rust_net.status())
+print()
 
 '''
 Running the optimization in Rust - This will take about one minute
@@ -116,16 +258,16 @@ print(f'\n\nDone in {elapsed:.1f}s\n')
 
 kw = {
     'seed': 460780573,
-    'max_iter': 5000,
+    'max_iter': 10000,
     'min_iter': 1000,
     'population_size': 250,
     'crossover_probability': 0.5,
     'mutation_probability': 0.005,
     'improvement_threshold': 0,
     'retries': 50,
-    'store_interval': 1,
+    'store_interval': 100,
     'notebook': False,
-    'progress_path': 'run.json',
+    'progress_path': 'run_eub.json',
 }
 
 print('\nRunning Optimization\n')
@@ -154,8 +296,8 @@ py_pop_dict  = src.optimization.population_to_dict(py_solutions)
 Saving
 '''
 
-network.to_json(generations, 'generations.json')
-network.to_json(network.data(py_solutions), 'population.json')
+network.to_json(generations, 'generations_eub.json')
+network.to_json(network.data(py_solutions), 'population_eub.json')
 
 '''
 Plotting Pareto Compositions

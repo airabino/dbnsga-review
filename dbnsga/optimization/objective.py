@@ -29,25 +29,12 @@ class Total_Cost(Objective):
         self.operational = Operational_Cost(**kwargs)
         self.capital = Capital_Cost(**kwargs)
 
-        # Optional depot capacity pricing tiers:
-        #   {depot: [(threshold, price), ...], ...}
-        # When a depot's vehicle count reaches a tier's threshold, that
-        # tier's price is added to cost. Tiers stack - a depot with 100
-        # vehicles pays for every tier whose threshold is <= 100.
-        depot_capacity_pricing = kwargs.get('depot_capacity_pricing', {})
-
-        self.depot_capacity_pricing = {
-            depot: sorted(tiers, key = lambda t: t[0])
-            for depot, tiers in depot_capacity_pricing.items()
-            }
-
     def evaluate_solution(self, network, solution):
 
         cost = 0.
 
         cost += self.capital.evaluate_solution(network, solution)
         cost += self.operational.evaluate_solution(network, solution)
-        cost += self.depot_capacity(network, solution)
 
         return cost
 
@@ -55,27 +42,7 @@ class Total_Cost(Objective):
 
         cost['capital'] = self.capital.describe(network, solution)
         cost['operational'] = self.operational.describe(network, solution)
-        cost['depot_capacity'] = self.depot_capacity(network, solution)
-
-        return cost
-
-    def depot_capacity(self, network, solution):
-        '''
-        Depot capacity penalties - stacking pricing tiers based on the
-        number of vehicles assigned to each depot.
-        '''
-
-        cost = 0.
-
-        for depot, tiers in self.depot_capacity_pricing.items():
-
-            n_vehicles = len(solution.vehicles.get(depot, []))
-
-            for threshold, price in tiers:
-
-                if n_vehicles >= threshold:
-
-                    cost += price
+        # cost['depot_capacity'] = self.depot_capacity(network, solution)
 
         return cost
 
@@ -184,45 +151,6 @@ class Capital_Cost(Objective):
 
         return cost
 
-    def vehicles1(self, network, solution):
-
-        cost = 0.
-
-        discount = 1 + self.discount_rate
-
-        vehicle_type_counts = defaultdict(int)
-
-        for depot, vehicles in solution.vehicles.items():
-
-            depot_types = []
-
-            for vehicle in vehicles:
-
-                vehicle_type_counts[vehicle.type] += 1
-
-                initial_cost = vehicle.unit_cost
-
-                if not vehicle.type in depot_types:
-
-                    initial_cost += vehicle.fixed_cost
-                    depot_types.append(vehicle.type)
-
-                cash_flows = [initial_cost + vehicle.annual_cost]
-
-                for period in range(1, vehicle.service_periods):
-
-                    cash_flow = vehicle.annual_cost
-
-                    cash_flows.append(cash_flow / discount ** period)
-
-                cash_flows[-1] += (
-                    vehicle.disposal_cost / discount ** vehicle.service_periods
-                    )
-
-                cost += sum(cash_flows)
-
-        return cost
-
     def vehicles(self, network, solution):
 
         cost = 0.
@@ -231,36 +159,42 @@ class Capital_Cost(Objective):
 
         vehicle_type_counts = defaultdict(int)
 
-        for depot, vehicles in solution.vehicles.items():
+        for depot, vehicles in solution.fleet['vehicles'].items():
             for vehicle in vehicles:
 
-                vehicle_type_counts[vehicle.type] += 1
+                vehicle_type_counts[vehicle] += 1
 
         for vehicle_type, count in vehicle_type_counts.items():
 
             vehicle_type_obj = network.vehicle_types[vehicle_type]
 
-            # reserve = np.ceil(
-            #     count * (1 - vehicle_type_obj.availability)
-            #     )
-            # total_vehicles = count + reserve
-
             total_vehicles = count
+            owned_vehicles = vehicle_type_obj.owned
+            net_vehicles = total_vehicles - owned_vehicles
 
-            # Periodical cash flows
-            cash_flows = []
+            if net_vehicles < 0:
+                # Vehicles need to be purchased
 
-            for period in range(1, vehicle_type_obj.service_periods):
+                cost += vehicle_type_obj.divestment_cost * net_vehicles
+
+            elif net_vehicles > 0:
+                # Vehicles need to be divested
+
+                # Periodical cash flows
+                cash_flows = [vehicle_type_obj.unit_cost]
+
+                for period in range(1, vehicle_type_obj.service_periods):
 
                     cash_flow = vehicle_type_obj.annual_cost
 
                     cash_flows.append(cash_flow / discount ** period)
 
-            cash_flows[0] += vehicle_type_obj.unit_cost
+                cost_per_vehicle = sum(cash_flows)
 
-            cost_per_vehicle = sum(cash_flows)
-
-            cost += cost_per_vehicle * total_vehicles
+                cost += (
+                    vehicle_type_obj.fixed_cost * (owned_vehicles == 0) +
+                    cost_per_vehicle * net_vehicles
+                    )
 
         return cost
 
@@ -270,28 +204,42 @@ class Capital_Cost(Objective):
 
         discount = 1 + self.discount_rate
 
-        for depot, ports in solution.ports.items():
+        supply_type_counts = defaultdict(int)
 
-            depot_types = []
-
+        for depot, ports in solution.fleet['ports'].items():
             for port in ports:
 
-                initial_cost = port.unit_cost
+                supply_type_counts[port] += 1
 
-                if not port.type in depot_types:
+        for supply_type, count in supply_type_counts.items():
 
-                    initial_cost += port.fixed_cost
-                    depot_types.append(port.type)
+            supply_type_obj = network.supply_types[supply_type]
 
-                cash_flows = [initial_cost]
+            total_ports = count
+            owned_ports = supply_type_obj.owned
+            net_ports = total_ports - owned_ports
 
-                for period in range(1, port.service_periods):
+            if net_ports < 0:
 
-                    cash_flow = port.annual_cost
+                cost += supply_type_obj.divestment_cost * net_ports
+
+            elif net_ports > 0:
+
+                # Periodical cash flows
+                cash_flows = [supply_type_obj.unit_cost]
+
+                for period in range(1, supply_type_obj.service_periods):
+
+                    cash_flow = supply_type_obj.annual_cost
 
                     cash_flows.append(cash_flow / discount ** period)
 
-                cost += sum(cash_flows)
+                cost_per_port = sum(cash_flows)
+
+                cost += (
+                    supply_type_obj.fixed_cost * (owned_ports == 0) +
+                    cost_per_port * net_ports
+                    )
 
         return cost
 
@@ -453,13 +401,13 @@ class Minimize_Fleet_Portion(Objective):
         n_included = 0
         n_total = 0
 
-        for depot, vehicles in solution.vehicles.items():
+        for depot, vehicles in solution.fleet['vehicles'].items():
 
             for vehicle in vehicles:
 
                 n_total += 1
 
-                if vehicle.type in self.included:
+                if vehicle in self.included:
 
                     n_included += 1
 

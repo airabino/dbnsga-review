@@ -26,13 +26,13 @@ class Fleet_Portion(Constraint):
         n_included = 0
         n_total = 0
 
-        for depot, vehicles in solution.vehicles.items():
+        for depot, vehicles in solution.fleet['vehicles'].items():
 
             for vehicle in vehicles:
 
                 n_total += 1
 
-                if vehicle.type in self.included:
+                if vehicle in self.included:
 
                     n_included += 1
 
@@ -40,39 +40,29 @@ class Fleet_Portion(Constraint):
 
         return self.penalty * (not compliant)
 
-class Port_Limit(Constraint):
+class Depot_Capacity(Constraint):
 
-    def __init__(self, sizes={}, penalty=1, **kwargs):
+    def __init__(self, penalty=1, **kwargs):
 
-        self.sizes = sizes
         self.penalty = penalty
 
     def evaluate(self, network, solution):
 
         penalty = 0
 
-        for depot, ports in solution.ports.items():
+        for depot, vehicles in solution.fleet['vehicles'].items():
 
-            if len(ports) > self.sizes.get(depot, np.inf):
+            size = sum([network.vehicle_types[v].size for v in vehicles])
+
+            if size > network.depots[depot].vehicle_capacity:
 
                 penalty += self.penalty
 
-        return penalty
+        for depot, ports in solution.fleet['ports'].items():
 
-class Lot_Size_Limit(Constraint):
+            size = sum([network.supply_types[p].size for p in ports])
 
-    def __init__(self, sizes={}, penalty=1, **kwargs):
-
-        self.sizes = sizes
-        self.penalty = penalty
-
-    def evaluate(self, network, solution):
-
-        penalty = 0
-
-        for depot, vehicles in solution.vehicles.items():
-
-            if len(vehicles) > self.sizes.get(depot, np.inf):
+            if size > network.depots[depot].port_capacity:
 
                 penalty += self.penalty
 

@@ -17,14 +17,11 @@ class Driver_Type():
 
 		# Cost parameters
 		self.hiring_cost = kwargs.get('hiring_cost', 0.) # Fixed cost per driver
+		self.layoff_cost = kwargs.get('layoff_cost', 0.)
 		self.driving_cost = kwargs.get('driving_cost', 0.) # Driving time-scaling cost
 		self.overhead_rate = kwargs.get('overhead_rate', 0.)
 
+		self.service_periods = kwargs.get('service_periods', 1) # Vehicle length of service
+
 		# Probability for generation and mutation
 		self.probability = kwargs.get('probability', 1.0)
-
-	def energy(self, tour, **kwargs):
-
-		energy_consumed = self.consumption * tour['distance']
-
-		return energy_consumed

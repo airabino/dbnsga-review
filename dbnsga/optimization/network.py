@@ -131,7 +131,8 @@ def population_to_dict(population):
             'fleet': deepcopy(solution.fleet),
             'reserve_fleet': deepcopy(solution.reserve_fleet),
             'vehicles': {d: [vi.type for vi in v] for d, v in solution.vehicles.items()},
-            'ports': {d: [vi.type for vi in v] for d, v in solution.ports.items()}
+            'ports': {d: [vi.type for vi in v] for d, v in solution.ports.items()},
+            'drivers': {d: [vi.type for vi in v] for d, v in solution.drivers.items()},
         }
 
         output[idx] = data

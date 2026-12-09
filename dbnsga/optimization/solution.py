@@ -128,7 +128,7 @@ class Solution():
             start_depot=deepcopy(self.start_depot),
             finish_depot=deepcopy(self.finish_depot),
             same_depot=deepcopy(self.same_depot),
-            driver=deepcopy(self.driver),
+            driver=deepcopy(self.driver_type),
             )
 
         return new_copy
@@ -140,86 +140,6 @@ class Solution():
 
         self.prior_rank = self.rank
         self.rank = new_rank
-
-    def initialize_cw_greedy(self, network, rng=None):
-        '''
-        Using modified Clarke-Wright greedy optimal method to provide an initial
-        successors structure
-
-        The goal is to minimize total bus non-service time (transit + idle)
-        '''
-
-        if rng is None:
-
-            rng = np.random.default_rng()\
-
-        # Edges are possible where depots and vehicle types match
-        check = lambda s, t: (
-            (self.depot[s] == self.depot[t]) &
-            (self.vehicle_type[s] == self.vehicle_type[t])
-            )
-
-        edges = [(s, t) for s, t in network.trips.edges if check(s, t)]
-
-        # Initially all tours are [d -> s -> d]
-        tours = {
-            s: {
-                'trips': [s],
-                **self._tour_information(
-                    network, {'depot': self.depot[s], 'trips': [s]}
-                )
-                } for s in network.trips.nodes
-            }
-
-        savings = []
-        c = count()
-
-        for s, t in edges:
-
-            d = self.depot[s]
-
-            combined = self._tour_information(
-                network, {'depot': self.depot[s], 'trips': [s, t]}
-                )
-
-            saved_cost = tours[s]['nsd'] + tours[t]['nsd'] - combined['nsd']
-
-            saved_distance = (
-                tours[s]['distance'] + tours[t]['distance'] - combined['distance']
-                )
-
-            heappush(savings, (saved_cost, next(c), saved_distance, s, t))
-
-        k = 0
-
-        veh_max_range = (
-            network.vehicle_types[self.vehicle_type[s]].energy_capacity /
-            network.vehicle_types[self.vehicle_type[s]].consumption
-            )
-
-        # print(veh_max_range)
-
-        for _ in range(len(savings)):
-
-            saved_cost, _, saved_distance, s, t = heappop(savings)
-
-            if (not s in tours) or (not t in tours):
-
-                continue
-
-            if tours[s]['distance'] + tours[t]['distance'] - saved_distance <= veh_max_range:
-
-                target_tour = tours.pop(t)
-
-                tours[s]['trips'] = tours[s]['trips'] + target_tour['trips']
-                tours[s]['distance'] = tours[s]['distance'] + target_tour['distance'] - saved_distance
-
-        self.successors = {s: 'depot' for s in network.trips.nodes}
-
-        for tour in tours:
-            for s, t in pairwise(tour[0]):
-
-                self.successors[s] = t
 
     def generate(self, network, rng=None, greedy=True):
 
@@ -285,6 +205,7 @@ class Solution():
 
             # Required Fleet
             self.fleet, self.reserve_fleet = self._fleet(network)
+            self.roster = {k: [d.type for d in v] for k, v in self.drivers.items()}
 
             self.tours = tours
             self.supply_events = supply_events
@@ -400,6 +321,7 @@ class Solution():
         finish_depot = {k: v for k, v in self.finish_depot.items()}
         vehicle_type = {k: v for k, v in self.vehicle_type.items()}
         supply_type = {k: v for k, v in self.supply_type.items()}
+        driver_type = {k: v for k, v in self.driver_type.items()}
 
         rn = rng.uniform(0, 1, size = len(self.vehicle_type))
 
@@ -410,6 +332,7 @@ class Solution():
                 start_depot[k] = partner.start_depot[k]
                 finish_depot[k] = partner.finish_depot[k]
                 supply_type[k] = partner.supply_type[k]
+                driver_type[k] = partner.driver_type[k]
 
         child = Solution(network)
 
@@ -418,6 +341,7 @@ class Solution():
         child.start_depot = start_depot
         child.finish_depot = finish_depot
         child.supply_type = supply_type
+        child.driver_type = driver_type
 
         return child
 
@@ -504,6 +428,15 @@ class Solution():
 
         selected_supply_type = pick_one_from_each_weighted(supply_type_choices, rng)
 
+        # Mutating driver type
+        driver_type_choices = [
+            [(s, network.driver_type_probabilities[s]) \
+            for s in network.vehicle_types[v].driver_types] \
+            for v in selected_vehicle_type
+            ]
+
+        selected_driver_type = pick_one_from_each_weighted(driver_type_choices, rng)
+
         rn = rng.uniform(0, 1, size = (2, len(self.vehicle_type)))
 
         for idx, source in enumerate(self.vehicle_type.keys()):
@@ -512,6 +445,7 @@ class Solution():
 
                 self.vehicle_type[source] = selected_vehicle_type[idx]
                 self.supply_type[source] = selected_supply_type[idx]
+                self.driver_type[source] = selected_driver_type[idx]
 
             if rn[1, idx] <= mutation_probability:
                 
@@ -1037,7 +971,7 @@ class Solution():
                             # Enough total time
 
                                 (_, _, tour['driver_idx'], tour['driver'],
-                                    time_rem_d, time_rem_t) = heappop(driver_type_heap)
+                                    time_rem_d, driver_start) = heappop(driver_type_heap)
                                 filled = True
 
                 if not filled:
@@ -1063,12 +997,14 @@ class Solution():
 
             return_time = tour['finish']
 
-            # Adding the vehicle to the heap
-            heappush(
-                driver_type_heaps[tour_start_depot][driver_type],
-                (return_time, next(c), tour['driver_idx'], tour['driver'],
-                    time_rem_d, driver_start)
-                )
+            if (return_time - driver_start) <= tour['driver'].total_time:
+
+                # Adding the vehicle to the heap
+                heappush(
+                    driver_type_heaps[tour_start_depot][driver_type],
+                    (return_time, next(c), tour['driver_idx'], tour['driver'],
+                        time_rem_d, driver_start)
+                    )
 
             completed_tours.append(tour)
 

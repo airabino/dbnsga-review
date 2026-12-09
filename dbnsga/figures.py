@@ -162,6 +162,79 @@ def generations_plot(ax, generations, xkey, ykey, **kwargs):
 
     return ax
 
+def fleet_scatter_pie(ax, population, fleet, **kwargs):
+
+    n_shown = kwargs.get('n_shown', 30)
+    size = kwargs.get('size', .35e-1)
+    cmap = kwargs.get('cmap', Colormap())
+    exponent = kwargs.get('exponent', 1)
+    keys = kwargs.get('keys', [])
+    rank = kwargs.get('rank', 0)
+    xscale = kwargs.get('xscale', 1)
+    yscale = kwargs.get('yscale', 1)
+    exclude = kwargs.get('exclude', [])
+
+    solutions = [p for p in population.values() if (p['rank'] <= rank)]
+
+    indices = n_highest_spread(
+        [list(s['fitness'].values()) for s in solutions], n_shown,
+    )
+    solutions = [solutions[i] for i in indices]
+
+    indices = np.argsort([list(s['fitness'].values())[0] for s in solutions])
+    solutions = [solutions[i] for i in indices]
+
+    x, y = np.array(
+            [list(s['fitness'].values()) for s in solutions]
+        ).T
+    
+    p = {k: [] for k in keys if not k in exclude}
+
+    for s in solutions:
+
+        types = np.array(
+            [v for d in s[fleet].values() for v in d]
+            )
+
+        for k, v in p.items():
+
+            v.append(sum(types == k))
+
+    pl = np.array(list(p.values())).T
+
+    s = np.array([sum(pli) ** exponent for pli in pl], dtype = float)
+    s /= s.mean()
+    s *= size
+
+    kw = {
+        'pad': 0.005,
+        'patch': {
+            'edgecolor': 'k',
+            'linewidth': .35,
+            'zorder': 2,
+        },
+        'labels': list(p.keys()),
+        'colors': cmap.colors(np.linspace(0, 1, len(p))),
+    }
+
+    _ = scatter_pie(ax, x * xscale, y * yscale, pl, s, **kw)
+
+    pt = pl.sum(axis=1)
+
+    _ = ax.text(
+        x.min() * xscale, y.min() * yscale,
+        f"Largest: {pt.max()}\nSmallest: {pt.min()}",
+        bbox = {
+            'facecolor': 'white', 'alpha': .8, 'edgecolor': '0.8',
+            'boxstyle': "round,pad=0.3,rounding_size=0.2"
+            }
+        )
+
+    _ = ax.legend()
+    _ = ax.grid(ls='--')
+    
+    return ax
+
 def vehicles_scatter_pie(ax, population, **kwargs):
 
     n_shown = kwargs.get('n_shown', 30)

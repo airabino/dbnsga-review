@@ -4,6 +4,10 @@ from collections import defaultdict
 
 from scipy.stats import norm
 
+def _epa(npv, r, n):
+
+    return npv / n if r == 0 else (npv * r) / (1 - (1 + r) ** (-n))
+
 class Objective():
     '''
     An objective is used to evaluate a solution
@@ -20,6 +24,13 @@ class Objective():
         return cost
 
 class Total_Cost(Objective):
+    '''
+    Equivalent Periodic Annuity (EPA) of Net Present Value (NPV) of total cost of
+    ownership for a fleet
+
+    NPV = sum([c_i / (1 + r)^(i) for i in n])
+    EPA = (NPV * r) / (1 - (1 + r))^(-n))
+    '''
 
     def __init__(self, **kwargs):
 
@@ -42,7 +53,6 @@ class Total_Cost(Objective):
 
         cost['capital'] = self.capital.describe(network, solution)
         cost['operational'] = self.operational.describe(network, solution)
-        # cost['depot_capacity'] = self.depot_capacity(network, solution)
 
         return cost
 
@@ -70,6 +80,7 @@ class Operational_Cost(Objective):
 
         cost += self.vehicles(network, solution)
         cost += self.stations(network, solution)
+        cost += self.drivers(network, solution)
 
         return cost
 
@@ -77,15 +88,44 @@ class Operational_Cost(Objective):
 
         cost['vehicles'] = self.vehicles(network, solution)
         cost['stations'] = self.stations(network, solution)
+        cost['drivers'] = self.drivers(network, solution)
 
         return cost
+    
+    def drivers(self, network, solution):
+
+        '''
+        Time costs - costs like driver pay which scale with time not
+        spent in depots
+        '''
+
+        epa = 0.
+
+        discount = 1 + self.discount_rate
+
+        for tour in solution.tours:
+
+            driver = tour['driver']
+
+            period_cost = (
+                self.schedules_per_period * tour['duration'] * driver.driving_cost
+                )
+
+            npv = sum(
+                [period_cost / discount ** p for p \
+                in list(range(driver.service_periods))]
+            )
+
+            epa += _epa(npv, self.discount_rate, driver.service_periods)
+
+        return epa
 
     def stations(self, network, solution):
         '''
         Station operational  costs scale with energy dispensed
         '''
 
-        cost = 0.
+        epa = 0.
 
         discount = 1 + self.discount_rate
 
@@ -97,11 +137,13 @@ class Operational_Cost(Objective):
                 self.schedules_per_period * event['energy'] * port.operational_cost
                 )
 
-            cost += sum(
+            npv = sum(
                 [period_cost / discount ** p for p in list(range(port.service_periods))]
             )
 
-        return cost
+            epa += _epa(npv, self.discount_rate, port.service_periods)
+
+        return epa
 
     def vehicles(self, network, solution):
 
@@ -110,7 +152,7 @@ class Operational_Cost(Objective):
         spent in depots
         '''
 
-        cost = 0.
+        epa = 0.
 
         discount = 1 + self.discount_rate
 
@@ -122,12 +164,14 @@ class Operational_Cost(Objective):
                 self.schedules_per_period * tour['duration'] * vehicle.operational_cost
                 )
 
-            cost += sum(
+            npv = sum(
                 [period_cost / discount ** p for p \
                 in list(range(vehicle.service_periods))]
             )
 
-        return cost
+            epa += _epa(npv, self.discount_rate, vehicle.service_periods)
+
+        return epa
 
 class Capital_Cost(Objective):
 
@@ -141,6 +185,7 @@ class Capital_Cost(Objective):
 
         cost += self.vehicles(network, solution)
         cost += self.stations(network, solution)
+        cost += self.drivers(network, solution)
 
         return cost
 
@@ -148,12 +193,50 @@ class Capital_Cost(Objective):
 
         cost['vehicles'] = self.vehicles(network, solution)
         cost['stations'] = self.stations(network, solution)
+        cost['drivers'] = self.drivers(network, solution)
 
         return cost
+    
+    def drivers(self, network, solution):
+
+        epa = 0.
+
+        discount = 1 + self.discount_rate
+
+        driver_type_counts = defaultdict(int)
+
+        for depot, drivers in solution.roster.items():
+            for driver in drivers:
+
+                driver_type_counts[driver] += 1
+
+        for driver_type, count in driver_type_counts.items():
+
+            driver_type_obj = network.driver_types[driver_type]
+
+            total_drivers = count
+            employed_drivers = driver_type_obj.employed
+            net_drivers = total_drivers - employed_drivers
+
+            if net_drivers < 0:
+
+                npv = driver_type_obj.layoff_cost * net_drivers
+
+            elif net_drivers > 0:
+
+                npv = driver_type_obj.hiring_cost * net_drivers
+
+            else:
+
+                npv = 0
+
+            epa += _epa(npv, self.discount_rate, driver_type_obj.service_periods)
+
+        return epa
 
     def vehicles(self, network, solution):
 
-        cost = 0.
+        epa = 0.
 
         discount = 1 + self.discount_rate
 
@@ -175,7 +258,7 @@ class Capital_Cost(Objective):
             if net_vehicles < 0:
                 # Vehicles need to be purchased
 
-                cost += vehicle_type_obj.divestment_cost * net_vehicles
+                npv = vehicle_type_obj.divestment_cost * net_vehicles
 
             elif net_vehicles > 0:
                 # Vehicles need to be divested
@@ -191,16 +274,22 @@ class Capital_Cost(Objective):
 
                 cost_per_vehicle = sum(cash_flows)
 
-                cost += (
+                npv = (
                     vehicle_type_obj.fixed_cost * (owned_vehicles == 0) +
                     cost_per_vehicle * net_vehicles
                     )
 
-        return cost
+            else:
+
+                npv = 0
+
+            epa += _epa(npv, self.discount_rate, vehicle_type_obj.service_periods)
+
+        return epa
 
     def stations(self, network, solution):
 
-        cost = 0.
+        epa = 0.
 
         discount = 1 + self.discount_rate
 
@@ -221,7 +310,7 @@ class Capital_Cost(Objective):
 
             if net_ports < 0:
 
-                cost += supply_type_obj.divestment_cost * net_ports
+                npv = supply_type_obj.divestment_cost * net_ports
 
             elif net_ports > 0:
 
@@ -236,12 +325,19 @@ class Capital_Cost(Objective):
 
                 cost_per_port = sum(cash_flows)
 
-                cost += (
+                npv = (
                     supply_type_obj.fixed_cost * (owned_ports == 0) +
                     cost_per_port * net_ports
                     )
 
-        return cost
+            else:
+
+                npv = 0
+
+            epa += _epa(npv, self.discount_rate, supply_type_obj.service_periods)
+
+
+        return epa
 
 class Minimize_Fleet_Portion(Objective):
     '''

@@ -172,6 +172,7 @@ def vehicles_scatter_pie(ax, population, **kwargs):
     rank = kwargs.get('rank', 0)
     xscale = kwargs.get('xscale', 1)
     yscale = kwargs.get('yscale', 1)
+    exclude = kwargs.get('exclude', [])
 
     solutions = [p for p in population.values() if (p['rank'] <= rank)]
 
@@ -187,11 +188,13 @@ def vehicles_scatter_pie(ax, population, **kwargs):
             [list(s['fitness'].values()) for s in solutions]
         ).T
     
-    p = {k: [] for k in keys}
+    p = {k: [] for k in keys if not k in exclude}
 
     for s in solutions:
 
-        types = np.array([v for d in s['vehicles'].values() for v in d])
+        types = np.array(
+            [v for d in s['vehicles'].values() for v in d]
+            )
 
         for k, v in p.items():
 
@@ -199,10 +202,7 @@ def vehicles_scatter_pie(ax, population, **kwargs):
 
     pl = np.array(list(p.values())).T
 
-    s = np.array(
-        [sum([len(v) for v in si['vehicles'].values()]) ** exponent for si in solutions],
-        dtype = float
-        )
+    s = np.array([sum(pli) ** exponent for pli in pl], dtype = float)
     s /= s.mean()
     s *= size
 
@@ -225,9 +225,9 @@ def vehicles_scatter_pie(ax, population, **kwargs):
         x.min() * xscale, y.min() * yscale,
         f"Largest: {pt.max()}\nSmallest: {pt.min()}",
         bbox = {
-        'facecolor': 'white', 'alpha': .8, 'edgecolor': '0.8',
-        'boxstyle': "round,pad=0.3,rounding_size=0.2"
-        }
+            'facecolor': 'white', 'alpha': .8, 'edgecolor': '0.8',
+            'boxstyle': "round,pad=0.3,rounding_size=0.2"
+            }
         )
 
     _ = ax.legend()
@@ -245,6 +245,7 @@ def ports_scatter_pie(ax, population, **kwargs):
     rank = kwargs.get('rank', 0)
     xscale = kwargs.get('xscale', 1)
     yscale = kwargs.get('yscale', 1)
+    exclude = kwargs.get('exclude', [])
 
     solutions = [p for p in population.values() if (p['rank'] <= rank)]
 
@@ -260,7 +261,7 @@ def ports_scatter_pie(ax, population, **kwargs):
             [list(s['fitness'].values()) for s in solutions]
         ).T
     
-    p = {k: [] for k in keys}
+    p = {k: [] for k in keys if not k in exclude}
 
     for s in solutions:
 
@@ -272,10 +273,7 @@ def ports_scatter_pie(ax, population, **kwargs):
 
     pl = np.array(list(p.values())).T
 
-    s = np.array(
-        [sum([len(v) for v in si['ports'].values()]) ** exponent for si in solutions],
-        dtype = float
-        )
+    s = np.array([sum(pli) ** exponent for pli in pl], dtype = float)
     s /= s.mean()
     s *= size
 

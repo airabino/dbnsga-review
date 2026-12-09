@@ -122,7 +122,8 @@ def population_to_dict(population):
             'penalty': deepcopy(solution.penalty),
             'fitness': deepcopy(solution.fitness),
             'successors': deepcopy(solution.successors),
-            'depot': deepcopy(solution.depot),
+            'start_depot': deepcopy(solution.start_depot),
+            'finish_depot': deepcopy(solution.finish_depot),
             'vehicle_type': deepcopy(solution.vehicle_type),
             'supply_type': deepcopy(solution.supply_type),
             'tours': deepcopy(solution.tours),
@@ -169,6 +170,19 @@ class Network():
              list(dict.fromkeys([(s, self.supply_type_probabilities[s]) \
              for k in t.get('vehicle_types', self.vehicle_type_names) \
              for s in self.vehicle_types[k].supply_types])) \
+             for _, t in self.trips.nodes(data=True)
+            ]
+
+        # A set of Driver objects
+        self.driver_types = kwargs.get('driver_types', {})
+        self.driver_type_names = list(self.driver_types.keys())
+        self.driver_type_probabilities = (
+            {k: v.probability for k, v in self.driver_types.items()}
+            )
+        self.trip_driver_types = [
+             list(dict.fromkeys([(s, self.driver_type_probabilities[s]) \
+             for k in t.get('vehicle_types', self.vehicle_type_names) \
+             for s in self.vehicle_types[k].driver_types])) \
              for _, t in self.trips.nodes(data=True)
             ]
 
@@ -234,6 +248,7 @@ class Network():
         dirichlet_alpha_min = kwargs.get('dirichlet_alpha_min', 0.05)
         dirichlet_alpha_max = kwargs.get('dirichlet_alpha_max', 0.5)
         greedy = kwargs.get('greedy', True)
+        same_depot = kwargs.get('same_depot', False)
 
         if population_size % 2 != 0:
 
@@ -253,6 +268,7 @@ class Network():
             kw = {
                 'dirichlet_alpha_min': dirichlet_alpha_min,
                 'dirichlet_alpha_max': dirichlet_alpha_max,
+                'same_depot': same_depot,
             }
 
             population.append(Solution(self, **kw).generate(self, rng=rng, greedy=greedy))
@@ -281,7 +297,9 @@ class Network():
                     successors=deepcopy(solution['successors']),
                     vehicle_type=deepcopy(solution['vehicle_type']),
                     supply_type=deepcopy(solution['supply_type']),
-                    depot=deepcopy(solution['depot']),
+                    start_depot=deepcopy(solution['start_depot']),
+                    finish_depot=deepcopy(solution['finish_depot']),
+                    same_depot=deepcopy(solution['same_depot'])
                     )
                 )
 
@@ -303,6 +321,7 @@ class Network():
         preserve_pareto = kwargs.get('preserve_pareto', True)
         improvement_threshold = kwargs.get('improvement_threshold', 0.)
         retries = kwargs.get('retries', 0)
+        same_depot = kwargs.get('same_depot', False)
 
         if population_size % 2 != 0:
 

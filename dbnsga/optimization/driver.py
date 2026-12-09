@@ -1,0 +1,30 @@
+import numpy as np
+
+class Driver_Type():
+
+	def __init__(self, **kwargs):
+
+		self.type = kwargs.get('type', 'driver')
+
+		self.driving_time = kwargs.get('driving_time', np.inf)
+		self.total_time = kwargs.get('total_time', np.inf)
+
+		# Portion of time that the driver is available
+		self.availability = kwargs.get('availability', 1)
+
+		# Number of type currently employed
+		self.employed = kwargs.get('employed', 0)
+
+		# Cost parameters
+		self.hiring_cost = kwargs.get('hiring_cost', 0.) # Fixed cost per driver
+		self.driving_cost = kwargs.get('driving_cost', 0.) # Driving time-scaling cost
+		self.overhead_rate = kwargs.get('overhead_rate', 0.)
+
+		# Probability for generation and mutation
+		self.probability = kwargs.get('probability', 1.0)
+
+	def energy(self, tour, **kwargs):
+
+		energy_consumed = self.consumption * tour['distance']
+
+		return energy_consumed

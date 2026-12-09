@@ -6,6 +6,9 @@ class Vehicle_Type():
 
 		# Supply type - vehicles may have multiple
 		self.supply_types = kwargs.get('supply_types', [])
+		
+		# Driver types capable of driving this vehicle type
+		self.driver_types = kwargs.get('driver_types', [])
 
 		# Maximum amount of energy storage
 		self.energy_capacity = kwargs.get('energy_capacity', 1)

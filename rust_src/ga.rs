@@ -54,8 +54,8 @@ pub(crate) fn pick_weighted<R: Rng>(items: &[usize], weights: &[f64], rng: &mut 
 // ---------------------------------------------------------------------------
 // Dirichlet sampling
 //
-// Python's _generate_vehicle_type / _generate_supply_type / _generate_depot
-// each draw a concentration
+// Python's _generate_vehicle_type / _generate_supply_type / _generate_depot /
+// _generate_driver each draw a concentration
 //     alpha = exp(uniform(log(alpha_min), log(alpha_max)))
 // and then probabilities p = rng.dirichlet(full(m, alpha)).
 // alpha_min and alpha_max are the dirichlet_alpha_min / dirichlet_alpha_max
@@ -161,8 +161,8 @@ fn generate_successors_greedy<R: Rng>(data: &NetworkData, rng: &mut R) -> Vec<us
 // generate_solution
 //
 // Builds random gene arrays for one Solution. Mirrors Python's
-// Solution.generate(), in the same order (vehicle type, supply type, depot,
-// then successors):
+// Solution.generate(), in the same order (vehicle type, supply type, start and
+// finish depot, driver type, then successors):
 //
 // Vehicle type (_generate_vehicle_type): draw one Dirichlet probability per
 //   vehicle type for this solution (random_dirichlet), then pick each trip's
@@ -173,11 +173,17 @@ fn generate_successors_greedy<R: Rng>(data: &NetworkData, rng: &mut R) -> Vec<us
 //   supply types compatible with that trip's chosen vehicle type, using those
 //   weights.
 //
-// Depot (_generate_depot): draw one Dirichlet probability per depot for this
-//   solution, then sample each trip's depot from that distribution. The
-//   network depot probabilities are not used here (they still are in mutate).
+// Depots (_generate_depot): draw one Dirichlet probability per depot for this
+//   solution, then sample each trip's start depot from that distribution. With
+//   same_depot the finish depots are the start depots; otherwise they are a
+//   second sample from the same distribution. The network depot probabilities
+//   are not used here (they still are in mutate).
 //
-// Each of the three draws its own Dirichlet concentration alpha, log-uniformly
+// Driver type (_generate_driver): draw one Dirichlet probability per driver
+//   type for this solution, then pick each trip's driver type from the driver
+//   types of that trip's chosen vehicle type, using those weights.
+//
+// Each of the four draws its own Dirichlet concentration alpha, log-uniformly
 // within [dirichlet_alpha_min, dirichlet_alpha_max].
 //
 // Successors: generate_successors_greedy when `greedy` is true (Python's
@@ -189,6 +195,7 @@ pub fn generate_solution<R: Rng>(
     greedy:              bool,
     dirichlet_alpha_min: f64,
     dirichlet_alpha_max: f64,
+    same_depot:          bool,
     rng:                 &mut R,
 ) -> Solution {
     let n = data.n_trips;
@@ -215,15 +222,28 @@ pub fn generate_solution<R: Rng>(
         supply_type[i] = pick_weighted(compatible, &st_weights, rng).unwrap_or(0);
     }
 
-    // ---- depot -------------------------------------------------------------
+    // ---- start / finish depot ----------------------------------------------
     let depot_weights = random_dirichlet(data.n_depots, dirichlet_alpha_min, dirichlet_alpha_max, rng);
 
     let depot_dist = WeightedIndex::new(&depot_weights)
         .expect("there must be at least one depot");
 
-    let mut depot = vec![0usize; n];
+    let start_depot: Vec<usize> = (0..n).map(|_| depot_dist.sample(rng)).collect();
+    let finish_depot: Vec<usize> = if same_depot {
+        start_depot.clone()
+    } else {
+        (0..n).map(|_| depot_dist.sample(rng)).collect()
+    };
+
+    // ---- driver_type -------------------------------------------------------
+    // Only driver types able to drive the trip's vehicle type are eligible
+    // (every vehicle type has at least one; checked by RustNetwork::new).
+    let dt_weights = random_dirichlet(data.n_driver_types, dirichlet_alpha_min, dirichlet_alpha_max, rng);
+
+    let mut driver_type = vec![0usize; n];
     for i in 0..n {
-        depot[i] = depot_dist.sample(rng);
+        let compatible = &data.vehicle_types[vehicle_type[i]].driver_type_indices;
+        driver_type[i] = pick_weighted(compatible, &dt_weights, rng).unwrap_or(0);
     }
 
     // ---- successors --------------------------------------------------------
@@ -237,7 +257,10 @@ pub fn generate_solution<R: Rng>(
     sol.successors   = successors;
     sol.vehicle_type = vehicle_type;
     sol.supply_type  = supply_type;
-    sol.depot        = depot;
+    sol.start_depot  = start_depot;
+    sol.finish_depot = finish_depot;
+    sol.driver_type  = driver_type;
+    sol.same_depot   = same_depot;
     sol
 }
 
@@ -305,9 +328,10 @@ fn integrate_gene(
 //    crossover_probability.
 // 3. Integrate contributed links with integrate_gene().
 // 4. Trips left without a successor go to the depot sentinel.
-// 5. vehicle_type, depot and supply_type genes are copied from the parent,
-//    and for each trip are taken together from the partner with probability
-//    crossover_probability.
+// 5. vehicle_type, start_depot, finish_depot, supply_type and driver_type
+//    genes are copied from the parent, and for each trip are taken together
+//    from the partner with probability crossover_probability.
+// 6. The child inherits the parent's same_depot.
 // ---------------------------------------------------------------------------
 
 pub fn cross<R: Rng>(
@@ -351,17 +375,21 @@ pub fn cross<R: Rng>(
         .map(|s| s.unwrap_or(data.depot_sentinel()))
         .collect();
 
-    // ---- Step 5: vehicle_type / depot / supply_type crossover --------------
+    // ---- Step 5: vehicle_type / depots / supply_type / driver_type crossover
     let mut vehicle_type = parent.vehicle_type.clone();
     let mut supply_type  = parent.supply_type.clone();
-    let mut depot        = parent.depot.clone();
+    let mut start_depot  = parent.start_depot.clone();
+    let mut finish_depot = parent.finish_depot.clone();
+    let mut driver_type  = parent.driver_type.clone();
 
     let rn: Vec<f64> = (0..n).map(|_| rng.gen::<f64>()).collect();
     for i in 0..n {
         if rn[i] <= crossover_probability {
             vehicle_type[i] = partner.vehicle_type[i];
-            depot[i]        = partner.depot[i];
+            start_depot[i]  = partner.start_depot[i];
+            finish_depot[i] = partner.finish_depot[i];
             supply_type[i]  = partner.supply_type[i];
+            driver_type[i]  = partner.driver_type[i];
         }
     }
 
@@ -369,7 +397,10 @@ pub fn cross<R: Rng>(
     child.successors   = successors;
     child.vehicle_type = vehicle_type;
     child.supply_type  = supply_type;
-    child.depot        = depot;
+    child.start_depot  = start_depot;
+    child.finish_depot = finish_depot;
+    child.driver_type  = driver_type;
+    child.same_depot   = parent.same_depot;
     child
 }
 
@@ -384,14 +415,19 @@ pub fn cross<R: Rng>(
 //    probability is halved because one successor mutation tends to change
 //    two links.
 // 2. Trips left without a successor go to the depot sentinel.
-// 3. For each trip, with probability mutation_probability, the vehicle_type
-//    and supply_type genes are resampled together; independently, with
-//    probability mutation_probability, the depot gene is resampled:
-//      depot        — from the network depot probabilities
+// 3. For each trip, with probability mutation_probability, the vehicle_type,
+//    supply_type and driver_type genes are resampled together; independently,
+//    with probability mutation_probability, the start and finish depot genes
+//    are resampled together:
+//      start_depot  — from the network depot probabilities
+//      finish_depot — the same draw as start_depot with same_depot, otherwise
+//                     a second draw from the network depot probabilities
 //      vehicle_type — from the trip's allowed types, weighted by the network
 //                     vehicle type probabilities
 //      supply_type  — from that vehicle type's supply types, weighted by the
 //                     network supply type probabilities
+//      driver_type  — from that vehicle type's driver types, weighted by the
+//                     network driver type probabilities
 //    A gene with nothing to choose from is left unchanged.
 // ---------------------------------------------------------------------------
 
@@ -442,14 +478,16 @@ pub fn mutate<R: Rng>(
         solution.successors[i] = succ[i].unwrap_or(data.depot_sentinel());
     }
 
-    // ---- Step 3: depot / vehicle_type / supply_type mutation ---------------
+    // ---- Step 3: depot / vehicle_type / supply_type / driver_type mutation -
     let depot_dist = WeightedIndex::new(&data.depot_probabilities)
         .expect("depot probabilities must be non-empty, non-negative and not all zero");
 
-    let mut selected_depot: Vec<usize> = Vec::with_capacity(n);
-    for _ in 0..n {
-        selected_depot.push(depot_dist.sample(rng));
-    }
+    let selected_start_depot: Vec<usize> = (0..n).map(|_| depot_dist.sample(rng)).collect();
+    let selected_finish_depot: Vec<usize> = if solution.same_depot {
+        selected_start_depot.clone()
+    } else {
+        (0..n).map(|_| depot_dist.sample(rng)).collect()
+    };
 
     let mut selected_vehicle_type: Vec<Option<usize>> = Vec::with_capacity(n);
     for i in 0..n {
@@ -471,7 +509,20 @@ pub fn mutate<R: Rng>(
         selected_supply_type.push(choice);
     }
 
-    // Separate draws: one for vehicle/supply type, one for depot
+    let mut selected_driver_type: Vec<Option<usize>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let choice = match selected_vehicle_type[i] {
+            Some(vt_idx) => pick_weighted(
+                &data.vehicle_types[vt_idx].driver_type_indices,
+                &data.dt_probabilities,
+                rng,
+            ),
+            None => None,
+        };
+        selected_driver_type.push(choice);
+    }
+
+    // Separate draws: one for vehicle/supply/driver type, one for depots
     let rn_type:  Vec<f64> = (0..n).map(|_| rng.gen::<f64>()).collect();
     let rn_depot: Vec<f64> = (0..n).map(|_| rng.gen::<f64>()).collect();
 
@@ -483,9 +534,13 @@ pub fn mutate<R: Rng>(
             if let Some(st_idx) = selected_supply_type[i] {
                 solution.supply_type[i] = st_idx;
             }
+            if let Some(dt_idx) = selected_driver_type[i] {
+                solution.driver_type[i] = dt_idx;
+            }
         }
         if rn_depot[i] <= mutation_probability {
-            solution.depot[i] = selected_depot[i];
+            solution.start_depot[i]  = selected_start_depot[i];
+            solution.finish_depot[i] = selected_finish_depot[i];
         }
     }
 }

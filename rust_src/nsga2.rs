@@ -517,7 +517,8 @@ pub fn compute_hypervolume(
 // Randomly generate an initial population. Mirrors Python's
 // Network.cold_start(). `greedy` selects greedy successor generation
 // (ga::generate_successors_greedy); dirichlet_alpha_min / dirichlet_alpha_max
-// bound the Dirichlet concentration used by ga::generate_solution().
+// bound the Dirichlet concentration used by ga::generate_solution();
+// same_depot sets each solution's same_depot and its finish depot genes.
 // Solutions are generated sequentially on the seeded RNG, so a given seed
 // always gives the same population. They are not solved or evaluated here;
 // optimize() does that.
@@ -530,6 +531,7 @@ pub fn cold_start<R: Rng>(
     greedy:              bool,
     dirichlet_alpha_min: f64,
     dirichlet_alpha_max: f64,
+    same_depot:          bool,
     disable_pb:          bool,
     rng:                 &mut R,
 ) -> Vec<Solution> {
@@ -538,7 +540,7 @@ pub fn cold_start<R: Rng>(
     let population = (0..population_size)
         .map(|_| {
             bar.inc(1);
-            ga::generate_solution(data, greedy, dirichlet_alpha_min, dirichlet_alpha_max, rng)
+            ga::generate_solution(data, greedy, dirichlet_alpha_min, dirichlet_alpha_max, same_depot, rng)
         })
         .collect();
 
@@ -567,6 +569,9 @@ pub struct SolutionStats {
     /// Whole-fleet count of each supply type, reserves included, indexed by
     /// supply type (Python: Solution.statistics()['port_counts']).
     pub port_counts: Vec<usize>,
+    /// Count of each driver type, indexed by driver type (Python:
+    /// Solution.statistics()['driver_counts']).
+    pub driver_counts: Vec<usize>,
 }
 
 /// Per-generation snapshot: one SolutionStats per individual in the population.
@@ -591,6 +596,7 @@ impl GenerationStats {
                 feasible: sol.feasible,
                 vehicle_counts: type_counts(&sol.fleet_vehicles, data.n_vehicle_types),
                 port_counts: type_counts(&sol.fleet_ports, data.n_supply_types),
+                driver_counts: type_counts(&sol.drivers, data.n_driver_types),
             }).collect(),
         }
     }

@@ -1,25 +1,31 @@
 // =============================================================================
-// solve.rs — Five-stage solve pipeline.
+// solve.rs — Seven-stage solve pipeline.
 //
-// Converts the four gene arrays (successors, vehicle_type, supply_type, depot)
-// stored in a Solution into fully-scheduled tours, supply events, and port
-// assignments.
+// Converts the gene arrays (successors, vehicle_type, supply_type,
+// start_depot, finish_depot, driver_type) stored in a Solution into
+// fully-scheduled tours, drivers, supply events, and port assignments.
 //
 // Stage order:
 //   1. build_tours         — reconstruct trip chains from successor encoding
-//   2. voting              — resolve depot / vehicle type / supply type by
-//                            plurality vote per tour, compute tour timing and
-//                            geometry, and split tours that are
-//                            energy-infeasible or contain trips the voted
-//                            vehicle type may not serve
+//   2. voting              — resolve start / finish depot, vehicle type, driver
+//                            type and supply type by plurality vote per tour,
+//                            compute tour timing and geometry, and split tours
+//                            that are energy-infeasible, contain trips the
+//                            voted vehicle type may not serve, or are longer
+//                            than the voted driver type's driving_time
 //   3. assign_vehicles     — assign physical vehicles
-//   4. build_supply_events — derive inter-tour charging/fueling events
-//   5. assign_ports        — assign charging ports
-//   6. assign_fleet        — add reserve vehicles and ports to the fleet
+//   4. assign_drivers      — assign drivers
+//   5. build_supply_events — derive inter-tour charging/fueling events
+//   6. assign_ports        — assign charging ports
+//   7. assign_fleet        — add reserve vehicles and ports to the fleet
+//
+// Tours may finish at a different depot from the one they start at; vehicles
+// and drivers are then available at the finish depot, and a vehicle may end
+// the day away from the depot it started at.
 //
 // Mirrors Python's Solution.solve() → _tours / _voting (incl. _tour_information)
-// / _vehicle_assignment / _supply_events / _port_assignment / _fleet pipeline
-// in dbnsga/optimization/solution.py.
+// / _vehicle_assignment / _driver_assignment / _supply_events /
+// _port_assignment / _fleet pipeline in dbnsga/optimization/solution.py.
 // =============================================================================
 
 use std::cmp::Reverse;
@@ -64,8 +70,8 @@ pub fn solve(data: &NetworkData, solution: &mut Solution) {
     // Stage 1: reconstruct tours from successor encoding
     let tours = build_tours(data, solution);
 
-    // Stage 2: vote on depot / vehicle type / supply type per tour, compute
-    // tour information, and split infeasible tours
+    // Stage 2: vote on depots / vehicle type / driver type / supply type per
+    // tour, compute tour information, and split infeasible tours
     let tours = voting(data, solution, tours);
 
     if tours.is_empty() {
@@ -76,13 +82,16 @@ pub fn solve(data: &NetworkData, solution: &mut Solution) {
     // Stage 3: assign physical vehicles
     let tours = assign_vehicles(data, solution, tours);
 
-    // Stage 4: derive inter-tour supply events
+    // Stage 4: assign drivers
+    let tours = assign_drivers(data, solution, tours);
+
+    // Stage 5: derive inter-tour supply events
     let supply_events = build_supply_events(&tours);
 
-    // Stage 5: assign charging ports
+    // Stage 6: assign charging ports
     let supply_events = assign_ports(data, solution, supply_events);
 
-    // Stage 6: whole fleet, with reserves
+    // Stage 7: whole fleet, with reserves
     assign_fleet(data, solution);
 
     solution.tours = tours;
@@ -175,8 +184,10 @@ fn build_tours(data: &NetworkData, solution: &Solution) -> Vec<Tour> {
 //
 // Mirrors Python's Solution._voting(). Tours are processed from a FIFO queue.
 // For each tour:
-//   1. Vote on depot (plurality of depot genes) and compute tour information
-//      (start, finish, distance, duration) using that depot.
+//   1. Vote on the start depot (plurality of start_depot genes) and the
+//      finish depot (plurality of finish_depot genes, or the start depot with
+//      same_depot), and compute tour information (start, finish, distance,
+//      duration) using those depots.
 //   2. Vote on vehicle type (plurality of vehicle_type genes) and compute the
 //      tour energy.
 //   3. Energy check — if energy exceeds the vehicle type's energy_capacity,
@@ -187,9 +198,16 @@ fn build_tours(data: &NetworkData, solution: &Solution) -> Vec<Tour> {
 //   4. Vehicle type compatibility — if any trip does not allow the voted
 //      vehicle type, the tour is split into allowed and disallowed trips and
 //      both parts are re-queued.
-//   5. Vote on supply type among the trips whose vehicle_type gene equals the
+//   5. Vote on driver type among the trips whose vehicle_type gene equals the
 //      winning vehicle type.
-//   6. If lamarckian, write the voted values back to the gene arrays.
+//   6. Driving time check — if the tour duration exceeds the driver type's
+//      driving_time, trips are removed from the end until the remainder is
+//      within it, and both parts are re-queued as in step 3. A single trip
+//      that is too long on its own is dropped and the penalty becomes
+//      infinite.
+//   7. Vote on supply type among the trips whose vehicle_type gene equals the
+//      winning vehicle type.
+//   8. If lamarckian, write the voted values back to the gene arrays.
 // ---------------------------------------------------------------------------
 
 fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<Tour> {
@@ -201,11 +219,17 @@ fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<
             continue;
         }
 
-        // --- Vote on depot, then compute tour information ---
-        let depot_idx = plurality(trips.iter().map(|&t| solution.depot[t]))
-            .expect("non-empty tour has a depot vote");
+        // --- Vote on start and finish depots, then compute tour information ---
+        let start_depot_idx = plurality(trips.iter().map(|&t| solution.start_depot[t]))
+            .expect("non-empty tour has a start depot vote");
+        let finish_depot_idx = if solution.same_depot {
+            start_depot_idx
+        } else {
+            plurality(trips.iter().map(|&t| solution.finish_depot[t]))
+                .expect("non-empty tour has a finish depot vote")
+        };
 
-        let mut tour = Tour { trips, depot_idx, ..Default::default() };
+        let mut tour = Tour { trips, start_depot_idx, finish_depot_idx, ..Default::default() };
         compute_tour_info(data, &mut tour);
 
         // --- Vote on vehicle type ---
@@ -231,9 +255,7 @@ fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<
             while energy > vt.energy_capacity && kept.len() > 1 {
                 removed.push(kept.pop().expect("kept has more than one trip"));
 
-                let mut tentative = Tour { trips: kept.clone(), depot_idx, ..Default::default() };
-                compute_tour_info(data, &mut tentative);
-                energy = vt.energy(tentative.distance);
+                energy = vt.energy(tentative_info(data, &kept, start_depot_idx, finish_depot_idx).distance);
             }
 
             // Trips were popped from the end — restore their original order.
@@ -272,6 +294,42 @@ fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<
             continue;
         }
 
+        // --- Vote on driver type (filtered to the winning vehicle type) ---
+        let dt_idx = plurality(
+            tour.trips.iter()
+                .filter(|&&t| solution.vehicle_type[t] == vt_idx)
+                .map(|&t| solution.driver_type[t]),
+        )
+        .expect("at least one trip carries the winning vehicle type");
+        let dt = &data.driver_types[dt_idx];
+
+        tour.driver_type_idx = dt_idx;
+
+        // --- Driving time feasibility ---
+        if tour.duration > dt.driving_time {
+            if tour.trips.len() <= 1 {
+                // A single trip cannot be split any further.
+                solution.penalty = f64::INFINITY;
+                continue;
+            }
+
+            let mut kept: Vec<usize> = tour.trips.clone();
+            let mut removed: Vec<usize> = Vec::new();
+            let mut duration = tour.duration;
+
+            while duration > dt.driving_time && kept.len() > 1 {
+                removed.push(kept.pop().expect("kept has more than one trip"));
+                duration = tentative_info(data, &kept, start_depot_idx, finish_depot_idx).duration;
+            }
+
+            // Trips were popped from the end — restore their original order.
+            removed.reverse();
+
+            queue.push_back(kept);
+            queue.push_back(removed);
+            continue;
+        }
+
         // --- Vote on supply type (filtered to the winning vehicle type) ---
         let st_idx = plurality(
             tour.trips.iter()
@@ -285,9 +343,11 @@ fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<
         // --- Lamarckian write-back ---
         if data.lamarckian {
             for &trip in &tour.trips {
-                solution.depot[trip]        = depot_idx;
+                solution.start_depot[trip]  = start_depot_idx;
+                solution.finish_depot[trip] = finish_depot_idx;
                 solution.vehicle_type[trip] = vt_idx;
                 solution.supply_type[trip]  = st_idx;
+                solution.driver_type[trip]  = dt_idx;
             }
         }
 
@@ -300,8 +360,9 @@ fn voting(data: &NetworkData, solution: &mut Solution, tours: Vec<Tour>) -> Vec<
 // ---------------------------------------------------------------------------
 // compute_tour_info (single tour)
 //
-// Fills tour.start, .finish, .distance, .duration using the depot already
-// stored in tour.depot_idx (the tour leaves from and returns to that depot).
+// Fills tour.start, .finish, .distance, .duration using the depots already
+// stored in tour.start_depot_idx (where the tour leaves from) and
+// tour.finish_depot_idx (where it returns to).
 // Mirrors Python's Solution._tour_information().
 //
 // tour.trips must be [trip_A, ..., trip_Z] (no sentinel brackets).
@@ -311,14 +372,15 @@ pub(crate) fn compute_tour_info(data: &NetworkData, tour: &mut Tour) {
     let n = tour.trips.len();
     debug_assert!(n >= 1, "tour must have at least 1 trip");
 
-    let depot_loc      = data.depots[tour.depot_idx].location_idx;
+    let start_loc      = data.depots[tour.start_depot_idx].location_idx;
+    let finish_loc     = data.depots[tour.finish_depot_idx].location_idx;
     let first_trip_idx = tour.trips[0];
     let last_trip_idx  = tour.trips[n - 1];
 
-    // ---- Outbound deadhead: depot → first trip's departure location ----
+    // ---- Outbound deadhead: start depot → first trip's departure location ----
     let first_start_loc = data.trips[first_trip_idx].start_location_idx;
-    let dh_out_dur  = data.location_duration(depot_loc, first_start_loc);
-    let dh_out_dist = data.location_distance(depot_loc, first_start_loc);
+    let dh_out_dur  = data.location_duration(start_loc, first_start_loc);
+    let dh_out_dist = data.location_distance(start_loc, first_start_loc);
 
     let tour_start = data.trips[first_trip_idx].start - dh_out_dur;
 
@@ -339,10 +401,10 @@ pub(crate) fn compute_tour_info(data: &NetworkData, tour: &mut Tour) {
         distance += data.trips[t].distance;
     }
 
-    // ---- Inbound deadhead: last trip's arrival location → depot ----
+    // ---- Inbound deadhead: last trip's arrival location → finish depot ----
     let last_end_loc = data.trips[last_trip_idx].end_location_idx;
-    duration += data.location_duration(last_end_loc, depot_loc);
-    distance += data.location_distance(last_end_loc, depot_loc);
+    duration += data.location_duration(last_end_loc, finish_loc);
+    distance += data.location_distance(last_end_loc, finish_loc);
 
     tour.start    = tour_start;
     tour.finish   = tour_start + duration;
@@ -350,15 +412,28 @@ pub(crate) fn compute_tour_info(data: &NetworkData, tour: &mut Tour) {
     tour.distance = distance;
 }
 
+/// Tour information of a shortened tour (used while splitting a tour).
+fn tentative_info(data: &NetworkData, trips: &[usize], start_depot_idx: usize, finish_depot_idx: usize) -> Tour {
+    let mut tentative = Tour {
+        trips: trips.to_vec(),
+        start_depot_idx,
+        finish_depot_idx,
+        ..Default::default()
+    };
+    compute_tour_info(data, &mut tentative);
+    tentative
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3 — assign_vehicles
 //
 // Processes tours in departure-time order. For each tour, draws an available
-// vehicle of the tour's type from vehicle_heaps[depot_idx][vt_idx] (one whose
-// return time is ≤ the tour's departure) or creates a new vehicle instance.
-// The vehicle is returned to the same heap at tour.finish + resupply time.
+// vehicle of the tour's type from vehicle_heaps[start_depot][vt_idx] (one
+// whose return time is ≤ the tour's departure) or creates a new vehicle
+// instance, listed at the tour's start depot. The vehicle is returned to the
+// heap of the tour's finish depot at tour.finish + resupply time.
 //
-// Modifies solution.vehicles[depot_idx].
+// Modifies solution.vehicles[start_depot].
 // Mirrors Python's Solution._vehicle_assignment().
 // ---------------------------------------------------------------------------
 
@@ -387,7 +462,8 @@ fn assign_vehicles(data: &NetworkData, solution: &mut Solution, mut tours: Vec<T
     while let Some(Reverse((OrdF64(depart), idx))) = heap.pop() {
         let vt_idx    = tours[idx].vehicle_type_idx;
         let st_idx    = tours[idx].supply_type_idx;
-        let depot_idx = tours[idx].depot_idx;
+        let depot_idx = tours[idx].start_depot_idx;
+        let finish    = tours[idx].finish_depot_idx;
         let energy    = tours[idx].energy;
 
         let vh = &mut vehicle_heaps[depot_idx][vt_idx];
@@ -411,7 +487,7 @@ fn assign_vehicles(data: &NetworkData, solution: &mut Solution, mut tours: Vec<T
             .resupply_time(data.vehicle_types[vt_idx].resupply_rate, energy);
         let return_time = tours[idx].finish + resupply;
 
-        vehicle_heaps[depot_idx][vt_idx].push(Reverse((OrdF64(return_time), heap_counter, vid)));
+        vehicle_heaps[finish][vt_idx].push(Reverse((OrdF64(return_time), heap_counter, vid)));
         heap_counter += 1;
 
         tours[idx].vehicle_instance_idx = vid;
@@ -422,14 +498,112 @@ fn assign_vehicles(data: &NetworkData, solution: &mut Solution, mut tours: Vec<T
 }
 
 // ---------------------------------------------------------------------------
-// Stage 4 — build_supply_events
+// Stage 4 — assign_drivers
+//
+// Processes tours in departure-time order. For each tour, looks for a driver
+// of the tour's driver type at its start depot, in order of availability
+// (earliest return first, then first pushed), who
+//   - has returned by the tour's departure,
+//   - has at least the tour's duration of driving time left, and
+//   - would finish the tour within total_time of their first tour's start.
+// The first such driver takes the tour; drivers checked before them stay
+// available. Otherwise a new driver is created, listed at the tour's start
+// depot, with driving_time left and the tour's start as their first start.
+//
+// The tour's duration is then taken from the driver's driving time. The
+// driver is available again at the tour's finish depot from tour.finish,
+// unless they have used up their total_time.
+//
+// Modifies solution.drivers[start_depot].
+// Mirrors Python's Solution._driver_assignment().
+// ---------------------------------------------------------------------------
+
+/// Driver waiting at a depot: (available_time, insertion_counter,
+/// driver_instance_idx, driving time left, first tour start).
+type DriverEntry = (OrdF64, usize, usize, OrdF64, OrdF64);
+
+fn assign_drivers(data: &NetworkData, solution: &mut Solution, mut tours: Vec<Tour>) -> Vec<Tour> {
+    if tours.is_empty() {
+        return tours;
+    }
+
+    // driver_heaps[depot_idx][dt_idx] = min-heap of DriverEntry
+    let mut driver_heaps: Vec<Vec<BinaryHeap<Reverse<DriverEntry>>>> = (0..data.n_depots)
+        .map(|_| (0..data.n_driver_types).map(|_| BinaryHeap::new()).collect())
+        .collect();
+
+    let mut driver_counter = 0usize;
+    let mut heap_counter   = 0usize;
+
+    // Tours ordered by start time; ties broken by the order they arrive in.
+    let mut heap: BinaryHeap<Reverse<(OrdF64, usize)>> = BinaryHeap::new();
+    for (i, tour) in tours.iter().enumerate() {
+        heap.push(Reverse((OrdF64(tour.start), i)));
+    }
+
+    let mut completed: Vec<Tour> = Vec::with_capacity(tours.len());
+
+    while let Some(Reverse((OrdF64(depart), idx))) = heap.pop() {
+        let dt_idx    = tours[idx].driver_type_idx;
+        let depot_idx = tours[idx].start_depot_idx;
+        let finish    = tours[idx].finish_depot_idx;
+        let duration  = tours[idx].duration;
+        let tour_end  = tours[idx].finish;
+        let dt        = &data.driver_types[dt_idx];
+
+        // Claim the first suitable waiting driver, if any
+        let dh = &mut driver_heaps[depot_idx][dt_idx];
+        let mut tried: Vec<Reverse<DriverEntry>> = Vec::new();
+        let mut claimed: Option<(usize, f64, f64)> = None;
+
+        while let Some(entry) = dh.pop() {
+            let Reverse((OrdF64(avail), _, did, OrdF64(time_left), OrdF64(first_start))) = entry;
+            if avail <= depart && time_left >= duration && tour_end - first_start <= dt.total_time {
+                claimed = Some((did, time_left, first_start));
+                break;
+            }
+            tried.push(entry);
+        }
+        for entry in tried {
+            dh.push(entry);
+        }
+
+        // Otherwise hire a new driver
+        let (did, time_left, first_start) = match claimed {
+            Some(c) => c,
+            None => {
+                let did = driver_counter;
+                driver_counter += 1;
+                solution.drivers[depot_idx].push(dt_idx);
+                (did, dt.driving_time, tours[idx].start)
+            }
+        };
+
+        let time_left = time_left - duration;
+
+        if tour_end - first_start <= dt.total_time {
+            driver_heaps[finish][dt_idx].push(Reverse((
+                OrdF64(tour_end), heap_counter, did, OrdF64(time_left), OrdF64(first_start),
+            )));
+            heap_counter += 1;
+        }
+
+        tours[idx].driver_instance_idx = did;
+        completed.push(tours[idx].clone());
+    }
+
+    completed
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5 — build_supply_events
 //
 // Groups completed tours by vehicle_instance_idx. For each vehicle, generates
 // one supply event per inter-tour gap and one final event after the last tour
 // (with latest_finish = 24 h + schedule_start).
 //
-// The event depot is the tour's depot — the vehicle charges at the depot it
-// returned to at the end of the tour.
+// The event depot is the tour's finish depot — the vehicle charges at the
+// depot it returned to at the end of the tour.
 // Mirrors Python's Solution._supply_events().
 // ---------------------------------------------------------------------------
 
@@ -471,7 +645,7 @@ fn build_supply_events(tours: &[Tour]) -> Vec<SupplyEvent> {
                 vehicle_instance_idx: *vehicle_idx,
                 vehicle_type_idx:     tour.vehicle_type_idx,
                 supply_type_idx:      tour.supply_type_idx,
-                depot_idx:            tour.depot_idx,
+                depot_idx:            tour.finish_depot_idx,
                 earliest_start:       tour.finish,
                 latest_finish,
                 energy:               tour.energy,
@@ -484,7 +658,7 @@ fn build_supply_events(tours: &[Tour]) -> Vec<SupplyEvent> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 5 — assign_ports
+// Stage 6 — assign_ports
 //
 // Processes supply events in latest_finish order (most urgent first).
 // Reuses the earliest-available port of the correct type at the event's depot
@@ -565,7 +739,7 @@ fn assign_ports(
 }
 
 // ---------------------------------------------------------------------------
-// Stage 6 — assign_fleet
+// Stage 7 — assign_fleet
 //
 // The whole fleet is the vehicles and ports assigned above plus reserves.
 // Each type needs ceil(count × (1 − availability)) reserves, counted across

@@ -15,8 +15,8 @@
 //     automatically Send + Sync).
 //   - Solution is Clone so offspring can be created from parents.
 //
-// Mirrors dbnsga/optimization: Vehicle_Type, Port_Type (supply types), Depot,
-// Solution, objectives and penalty-based constraints.
+// Mirrors dbnsga/optimization: Vehicle_Type, Port_Type (supply types),
+// Driver_Type, Depot, Solution, objectives and penalty-based constraints.
 // =============================================================================
 
 // -----------------------------------------------------------------------------
@@ -37,15 +37,20 @@ pub struct VehicleType {
     /// Fraction of vehicles available for service, in (0, 1]. Reserve
     /// vehicles cover the rest (see solve::assign_fleet).
     pub availability: f64,
-    /// $ — one-time cost of buying any vehicles of this type (charged once
-    /// across the network).
+    /// Number of this type already in the fleet (Python: owned). Only the net
+    /// purchase (or divestment) is costed.
+    pub owned: i64,
+    /// $ — one-time cost of buying vehicles of this type, charged only when
+    /// none are owned.
     pub fixed_cost: f64,
     /// $ — per-vehicle acquisition cost.
     pub unit_cost: f64,
     /// $/year — annual maintenance cost per vehicle.
     pub annual_cost: f64,
-    /// Years of service life (used for NPV calculations).
+    /// Years of service life (used for NPV / EPA calculations).
     pub service_periods: usize,
+    /// $ — cost per owned vehicle divested (Python: divestment_cost).
+    pub divestment_cost: f64,
     /// $/s — time-based operational cost (driver pay, etc.) per second of tour.
     pub operational_cost: f64,
     /// Space one vehicle takes up at a depot (Python: size), compared with
@@ -54,6 +59,9 @@ pub struct VehicleType {
     /// Indices into NetworkData::supply_types for compatible supply types.
     /// Replaces Python's supply_types: List[str].
     pub supply_type_indices: Vec<usize>,
+    /// Indices into NetworkData::driver_types for driver types able to drive
+    /// this vehicle type. Replaces Python's driver_types: List[str].
+    pub driver_type_indices: Vec<usize>,
 }
 
 impl VehicleType {
@@ -78,8 +86,11 @@ pub struct PortType {
     /// Fraction of ports available for service, in (0, 1]. Reserve ports
     /// cover the rest (see solve::assign_fleet).
     pub availability: f64,
-    /// $ — one-time cost of buying any ports of this type (charged once
-    /// across the network).
+    /// Number of this type already built (Python: owned). Only the net
+    /// purchase (or divestment) is costed.
+    pub owned: i64,
+    /// $ — one-time cost of buying ports of this type, charged only when
+    /// none are owned.
     pub fixed_cost: f64,
     /// $ — per-port equipment cost.
     pub unit_cost: f64,
@@ -87,6 +98,8 @@ pub struct PortType {
     pub annual_cost: f64,
     /// Years of service life.
     pub service_periods: usize,
+    /// $ — cost per owned port divested (Python: divestment_cost).
+    pub divestment_cost: f64,
     /// $/J — energy-based operational cost per joule dispensed.
     pub operational_cost: f64,
     /// Space one port takes up at a depot (Python: size), compared with
@@ -103,6 +116,29 @@ impl PortType {
         let power = vehicle_resupply_rate.min(self.resupply_rate);
         energy / power + self.operating_time
     }
+}
+
+/// Limits and cost parameters for one driver type. Mirrors Python's
+/// Driver_Type (availability and overhead_rate are not used yet).
+#[derive(Clone, Debug)]
+pub struct DriverType {
+    /// s — longest single tour a driver may drive, and the driving time
+    /// available per driver per day (Python: driving_time; inf = no limit).
+    pub driving_time: f64,
+    /// s — longest span from a driver's first tour start to the finish of a
+    /// later tour (Python: total_time; inf = no limit).
+    pub total_time: f64,
+    /// Number of this type currently employed (Python: employed). Only the
+    /// net hiring (or layoff) is costed.
+    pub employed: i64,
+    /// $ — cost per driver hired.
+    pub hiring_cost: f64,
+    /// $ — cost per employed driver laid off.
+    pub layoff_cost: f64,
+    /// $/s — cost per second of tour duration driven.
+    pub driving_cost: f64,
+    /// Periods used for the EPA of driver costs.
+    pub service_periods: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -154,7 +190,7 @@ pub struct Trip {
 /// physical vehicle. Equivalent to Python's tour dict.
 ///
 /// tour.trips = [trip_A, ..., trip_Z] — real trip indices only, no sentinel brackets.
-/// The tour starts and ends at the same depot (Python's tour['depot']).
+/// The tour starts at start_depot_idx and ends at finish_depot_idx.
 #[derive(Clone, Debug, Default)]
 pub struct Tour {
     /// Ordered sequence of real trip indices: [trip_A, ..., trip_Z].
@@ -165,9 +201,18 @@ pub struct Tour {
     pub supply_type_idx: usize,
     /// Unique vehicle instance identifier within this solution (Python: tour['vehicle_idx']).
     pub vehicle_instance_idx: usize,
-    /// Depot the vehicle departs from and returns to
-    /// (index into NetworkData::depots; Python: tour['depot']).
-    pub depot_idx: usize,
+    /// Depot the tour departs from (index into NetworkData::depots;
+    /// Python: tour['start_depot']).
+    pub start_depot_idx: usize,
+    /// Depot the tour returns to (Python: tour['finish_depot']). The vehicle
+    /// and driver are available there afterwards; with same_depot it equals
+    /// start_depot_idx.
+    pub finish_depot_idx: usize,
+    /// Index into NetworkData::driver_types (Python: tour['driver_type']).
+    pub driver_type_idx: usize,
+    /// Unique driver instance identifier within this solution
+    /// (Python: tour['driver_idx']).
+    pub driver_instance_idx: usize,
     /// Wall-clock departure time (s from midnight), including deadhead from the depot.
     pub start: f64,
     /// Wall-clock return time (s from midnight), including deadhead to the depot.
@@ -193,7 +238,8 @@ pub struct SupplyEvent {
     pub supply_type_idx: usize,
     /// Unique port instance identifier within this solution.
     pub port_instance_idx: usize,
-    /// Index into NetworkData::depots.
+    /// Index into NetworkData::depots — the finish depot of the tour before
+    /// the event (Python: the tour's finish_depot).
     pub depot_idx: usize,
     /// Earliest the event can start (= previous tour finish time).
     pub earliest_start: f64,
@@ -218,14 +264,16 @@ pub struct SupplyEvent {
 /// Daily_Cost_Detailed (tariff-based) is not supported by the Rust core.
 #[derive(Clone, Debug)]
 pub enum ObjectiveKind {
-    /// NPV of acquisition + annual maintenance for the whole fleet,
-    /// reserves included.
-    /// Mirrors Python's Capital_Cost.
+    /// Equivalent periodic annuity (EPA) of the net purchase or divestment
+    /// of vehicles and ports (whole fleet, reserves included, against the
+    /// owned counts) and the net hiring or layoff of drivers (against the
+    /// employed counts). Mirrors Python's Capital_Cost.
     Capital {
         discount_rate: f64,
     },
-    /// NPV of time-based vehicle costs + energy-based port costs, scaled by
-    /// schedules_per_period. Mirrors Python's Operational_Cost.
+    /// EPA of time-based vehicle costs, energy-based port costs and
+    /// time-based driver costs, scaled by schedules_per_period. Mirrors
+    /// Python's Operational_Cost.
     Operational {
         schedules_per_period: f64,
         discount_rate: f64,
@@ -233,6 +281,11 @@ pub enum ObjectiveKind {
     /// Fraction of the whole fleet (reserves included) whose vehicle type is
     /// in `included`. Mirrors Python's Minimize_Fleet_Portion.
     FleetPortion {
+        included: Vec<usize>,
+    },
+    /// Fraction of trips served by tours whose vehicle type is in
+    /// `included`. Mirrors Python's Minimize_Trip_Portion.
+    TripPortion {
         included: Vec<usize>,
     },
     /// Capital_Cost + Operational_Cost. Mirrors Python's Total_Cost.
@@ -306,7 +359,8 @@ pub struct NetworkData {
     // --- Depot configuration ---
     /// Depots, indexed by depot_idx (the order of Python's network.depots).
     /// Any successor value >= n_trips is the single "return to depot" sentinel —
-    /// the actual depot is determined by voting on the depot gene array.
+    /// the actual depots are determined by voting on the start_depot and
+    /// finish_depot gene arrays.
     pub depots: Vec<Depot>,
     pub n_depots: usize,
     /// Depot sampling weights (Depot.probability, default 1.0).
@@ -327,6 +381,12 @@ pub struct NetworkData {
     /// Supply type sampling weights (Port_Type.probability, default 1.0).
     /// Mirrors Python's Network.supply_type_probabilities. Used by mutation.
     pub st_probabilities: Vec<f64>,
+    /// Driver types. Mirrors Python's Network.driver_types.
+    pub driver_types: Vec<DriverType>,
+    pub n_driver_types: usize,
+    /// Driver type sampling weights (Driver_Type.probability, default 1.0).
+    /// Mirrors Python's Network.driver_type_probabilities. Used by mutation.
+    pub dt_probabilities: Vec<f64>,
 
     // --- Objectives and constraints ---
     /// Ordered list of objectives. fitness[i] corresponds to objectives[i].
@@ -337,8 +397,8 @@ pub struct NetworkData {
     pub constraints: ConstraintConfig,
 
     // --- Solver behaviour ---
-    /// When true, the results of tour voting (depot, vehicle type, supply
-    /// type) are written back to the solution's gene arrays.
+    /// When true, the results of tour voting (start and finish depot, vehicle
+    /// type, supply type, driver type) are written back to the solution's gene arrays.
     /// Mirrors Python's Network.lamarckian.
     pub lamarckian: bool,
 }
@@ -402,11 +462,13 @@ pub fn type_counts(fleet: &[Vec<usize>], n_types: usize) -> Vec<usize> {
 
 /// A single individual in the NSGA-II population.
 ///
-/// Four gene arrays are the search variables (mirroring Python's Solution):
+/// Six gene arrays are the search variables (mirroring Python's Solution):
 ///   successors[i]   — what node trip i hands off to (trip idx or depot sentinel n_trips)
 ///   vehicle_type[i] — which vehicle type serves trip i
 ///   supply_type[i]  — which supply (port) type services the vehicle after trip i
-///   depot[i]        — which depot the tour containing trip i departs from and returns to
+///   start_depot[i]  — which depot the tour containing trip i departs from
+///   finish_depot[i] — which depot that tour returns to (ignored with same_depot)
+///   driver_type[i]  — which driver type drives the tour containing trip i
 ///
 /// All other fields are derived state, populated by solve() and evaluate().
 /// Clone is derived so offspring can be produced without unsafe code.
@@ -424,8 +486,19 @@ pub struct Solution {
     /// supply_type[trip_idx] = index into NetworkData::supply_types.
     pub supply_type: Vec<usize>,
 
-    /// depot[trip_idx] = index into NetworkData::depots.
-    pub depot: Vec<usize>,
+    /// start_depot[trip_idx] = index into NetworkData::depots.
+    pub start_depot: Vec<usize>,
+
+    /// finish_depot[trip_idx] = index into NetworkData::depots.
+    pub finish_depot: Vec<usize>,
+
+    /// driver_type[trip_idx] = index into NetworkData::driver_types.
+    pub driver_type: Vec<usize>,
+
+    /// When true, every tour returns to its start depot and finish_depot is
+    /// ignored in voting (Python: Solution.same_depot). optimize() sets it
+    /// for the whole population.
+    pub same_depot: bool,
 
     // --- Evaluation state ---
 
@@ -455,6 +528,11 @@ pub struct Solution {
     /// ports[depot_idx] = list of supply_type indices, one per port instance.
     pub ports: Vec<Vec<usize>>,
 
+    /// drivers[depot_idx] = list of driver_type indices, one per driver,
+    /// listed at the depot of the driver's first tour (Python:
+    /// Solution.drivers / roster).
+    pub drivers: Vec<Vec<usize>>,
+
     /// Whole fleet: the vehicles and ports above plus the reserves, by depot.
     /// Mirrors Python's Solution.fleet. Costs and constraints use these.
     pub fleet_vehicles: Vec<Vec<usize>>,
@@ -478,7 +556,10 @@ impl Solution {
             successors:    vec![0; n_trips],
             vehicle_type:  vec![0; n_trips],
             supply_type:   vec![0; n_trips],
-            depot:         vec![0; n_trips],
+            start_depot:   vec![0; n_trips],
+            finish_depot:  vec![0; n_trips],
+            driver_type:   vec![0; n_trips],
+            same_depot:    false,
             feasible:      true,
             penalty:       0.0,
             fitness:       vec![f64::MAX; n_objectives],
@@ -486,6 +567,7 @@ impl Solution {
             age:           0,
             vehicles:      vec![Vec::new(); n_depots],
             ports:         vec![Vec::new(); n_depots],
+            drivers:       vec![Vec::new(); n_depots],
             fleet_vehicles:   vec![Vec::new(); n_depots],
             fleet_ports:      vec![Vec::new(); n_depots],
             reserve_vehicles: vec![Vec::new(); n_depots],
@@ -506,7 +588,10 @@ impl Solution {
         copy.successors.clone_from(&self.successors);
         copy.vehicle_type.clone_from(&self.vehicle_type);
         copy.supply_type.clone_from(&self.supply_type);
-        copy.depot.clone_from(&self.depot);
+        copy.start_depot.clone_from(&self.start_depot);
+        copy.finish_depot.clone_from(&self.finish_depot);
+        copy.driver_type.clone_from(&self.driver_type);
+        copy.same_depot = self.same_depot;
         copy
     }
 
@@ -517,7 +602,7 @@ impl Solution {
     }
 
     /// Clear all derived (solved) state before re-running solve().
-    /// Gene arrays (successors, vehicle_type, supply_type, depot) are preserved.
+    /// Gene arrays and same_depot are preserved.
     pub fn clear_solved_state(&mut self) {
         self.feasible = true;
         self.penalty = 0.0;
@@ -529,6 +614,9 @@ impl Solution {
         }
         for p in &mut self.ports {
             p.clear();
+        }
+        for d in &mut self.drivers {
+            d.clear();
         }
         for list in self.fleet_vehicles.iter_mut()
             .chain(self.fleet_ports.iter_mut())

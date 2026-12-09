@@ -203,7 +203,7 @@ class Capital_Cost(Objective):
 
         discount = 1 + self.discount_rate
 
-        driver_type_counts = defaultdict(int)
+        driver_type_counts = {d: 0 for d in network.driver_types.keys()}
 
         for depot, drivers in solution.roster.items():
             for driver in drivers:
@@ -220,7 +220,7 @@ class Capital_Cost(Objective):
 
             if net_drivers < 0:
 
-                npv = driver_type_obj.layoff_cost * net_drivers
+                npv = driver_type_obj.layoff_cost * -net_drivers
 
             elif net_drivers > 0:
 
@@ -240,7 +240,7 @@ class Capital_Cost(Objective):
 
         discount = 1 + self.discount_rate
 
-        vehicle_type_counts = defaultdict(int)
+        vehicle_type_counts = {d: 0 for d in network.vehicle_types.keys()}
 
         for depot, vehicles in solution.fleet['vehicles'].items():
             for vehicle in vehicles:
@@ -256,17 +256,17 @@ class Capital_Cost(Objective):
             net_vehicles = total_vehicles - owned_vehicles
 
             if net_vehicles < 0:
-                # Vehicles need to be purchased
+                # Vehicles need to be sold
 
-                npv = vehicle_type_obj.divestment_cost * net_vehicles
+                npv = vehicle_type_obj.divestment_cost * -net_vehicles
 
             elif net_vehicles > 0:
-                # Vehicles need to be divested
+                # Vehicles need to be purchased
 
                 # Periodical cash flows
                 cash_flows = [vehicle_type_obj.unit_cost]
 
-                for period in range(1, vehicle_type_obj.service_periods):
+                for period in range(vehicle_type_obj.service_periods):
 
                     cash_flow = vehicle_type_obj.annual_cost
 
@@ -293,7 +293,7 @@ class Capital_Cost(Objective):
 
         discount = 1 + self.discount_rate
 
-        supply_type_counts = defaultdict(int)
+        supply_type_counts = {d: 0 for d in network.supply_types.keys()}
 
         for depot, ports in solution.fleet['ports'].items():
             for port in ports:
@@ -310,14 +310,14 @@ class Capital_Cost(Objective):
 
             if net_ports < 0:
 
-                npv = supply_type_obj.divestment_cost * net_ports
+                npv = supply_type_obj.divestment_cost * -net_ports
 
             elif net_ports > 0:
 
                 # Periodical cash flows
                 cash_flows = [supply_type_obj.unit_cost]
 
-                for period in range(1, supply_type_obj.service_periods):
+                for period in range(supply_type_obj.service_periods):
 
                     cash_flow = supply_type_obj.annual_cost
 
@@ -368,7 +368,7 @@ class Minimize_Fleet_Portion(Objective):
 
         return cost
 
-class Minimize_Trip_Portion():
+class Minimize_Trip_Portion(Objective):
     '''
     An objective is used to evaluate a solution
     '''

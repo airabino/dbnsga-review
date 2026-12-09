@@ -96,7 +96,7 @@ class Solution():
         self.supply_type = kwargs.get('supply_type', None)
         self.start_depot = kwargs.get('start_depot', None)
         self.finish_depot = kwargs.get('finish_depot', None)
-        self.driver_type = kwargs.get('driver', None)
+        self.driver_type = kwargs.get('driver_type', None)
 
         self.same_depot = kwargs.get('same_depot', False)
         
@@ -128,7 +128,7 @@ class Solution():
             start_depot=deepcopy(self.start_depot),
             finish_depot=deepcopy(self.finish_depot),
             same_depot=deepcopy(self.same_depot),
-            driver=deepcopy(self.driver_type),
+            driver_type=deepcopy(self.driver_type),
             )
 
         return new_copy
@@ -179,23 +179,23 @@ class Solution():
 
             tours = self._vehicle_assignment(network, tours)
 
-            if not self.same_depot:
+            # if not self.same_depot:
 
-                vehicle_tours = defaultdict(list)
+            #     vehicle_tours = defaultdict(list)
 
-                for idx, tour in enumerate(tours):
+            #     for idx, tour in enumerate(tours):
 
-                    vehicle_tours[tour['vehicle_idx']].append(idx)
+            #         vehicle_tours[tour['vehicle_idx']].append(idx)
 
-                for tour_indices in vehicle_tours.values():
+            #     for tour_indices in vehicle_tours.values():
 
-                    for s, t in pairwise(tour_indices):
+            #         tours[tour_indices[-1]]['finish_depot'] = (
+            #             tours[tour_indices[0]]['start_depot']
+            #             )
 
-                        tours[t]['start_depot'] = tours[s]['finish_depot']
-
-                    tours[tour_indices[-1]]['finish_depot'] = (
-                        tours[tour_indices[0]]['start_depot']
-                        )
+            #         tours[tour_indices[-1]] = self._tour_information(
+            #             network,tours[tour_indices[-1]]
+            #             )
 
             tours = self._driver_assignment(network, tours)
 
@@ -242,6 +242,9 @@ class Solution():
             'port_counts': dict(
                 Counter([vi for d, v in self.fleet['ports'].items() for vi in v])
                 ),
+            'driver_counts': dict(
+                Counter([vi for d, v in self.roster.items() for vi in v])
+                ),
         }
 
         return output
@@ -255,7 +258,7 @@ class Solution():
             'finish_depot': deepcopy(self.finish_depot),
             'supply_type': deepcopy(self.supply_type),
             'same_depot': deepcopy(self.same_depot),
-            'driver': deepcopy(self.driver),
+            'driver_type': deepcopy(self.driver_type),
         }
 
         return output
@@ -334,7 +337,7 @@ class Solution():
                 supply_type[k] = partner.supply_type[k]
                 driver_type[k] = partner.driver_type[k]
 
-        child = Solution(network)
+        child = Solution(network, same_depot=self.same_depot)
 
         child.successors = successors
         child.vehicle_type = vehicle_type
@@ -702,6 +705,7 @@ class Solution():
             if self.same_depot:
 
                 tour['finish_depot'] = tour['start_depot']
+                selected_finish_depot = selected_start_depot
 
             else:
 
@@ -815,7 +819,7 @@ class Solution():
                         'finish_depot': tour['finish_depot']
                         }
                     tentative_tour = self._tour_information(network, tentative_tour)
-                    tentative_tour_energy = tentative_tour['duration']
+                    tentative_tour_duration = tentative_tour['duration']
 
                     remove.append(trips[-1])
                     trips = trips[:-1]
@@ -841,6 +845,7 @@ class Solution():
                     self.finish_depot[trip] = selected_finish_depot
                     self.vehicle_type[trip] = selected_vehicle_type
                     self.supply_type[trip] = selected_supply_type
+                    self.driver_type[trip] = selected_driver_type
 
             feasible_tours.append(tour)
             
@@ -914,7 +919,7 @@ class Solution():
 
             # Adding the vehicle to the heap
             heappush(
-                vehicle_type_heaps[tour_start_depot][vehicle_type],
+                vehicle_type_heaps[tour_finish_depot][vehicle_type],
                 (return_time, next(c), tour['vehicle_idx'], tour['vehicle'])
                 )
 
@@ -964,15 +969,36 @@ class Solution():
                 # Checking for an available driver with sufficient remaining time
                 filled = False
 
-                for potential_driver in driver_type_heap:
-                    if potential_driver[0] <= departure_time: # Driver available
-                        if potential_driver[4] >= tour['duration']: # Enough drv time
-                            if (tour['finish'] - potential_driver[5]) <= potential_driver[3].total_time:
-                            # Enough total time
+                tried = []
 
-                                (_, _, tour['driver_idx'], tour['driver'],
-                                    time_rem_d, driver_start) = heappop(driver_type_heap)
-                                filled = True
+                while driver_type_heap:
+
+                    available_time, cnt, idx, driver, time_rem_d, driver_start = heappop(
+                        driver_type_heap
+                        )
+
+                    available = available_time <= departure_time
+                    drive_time = time_rem_d >= tour['duration']
+                    total_time = (
+                        (tour['finish'] - driver_start) <= driver.total_time
+                        )
+
+                    if available and drive_time and total_time:
+
+                        tour['driver_idx'] = idx
+                        tour['driver'] = driver
+                        filled = True
+                        break
+
+                    else:
+
+                        tried.append(
+                            (available_time, cnt, idx, driver, time_rem_d, driver_start)
+                            )
+
+                for data in tried:
+
+                    heappush(driver_type_heap, data)
 
                 if not filled:
 
@@ -1001,7 +1027,7 @@ class Solution():
 
                 # Adding the vehicle to the heap
                 heappush(
-                    driver_type_heaps[tour_start_depot][driver_type],
+                    driver_type_heaps[tour_finish_depot][driver_type],
                     (return_time, next(c), tour['driver_idx'], tour['driver'],
                         time_rem_d, driver_start)
                     )

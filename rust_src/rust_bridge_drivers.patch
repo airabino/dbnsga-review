@@ -1,0 +1,375 @@
+--- a/dbnsga/rust_bridge.py	2026-12-09 02:13:43.836054736 -0800
++++ b/dbnsga/rust_bridge.py	2026-12-09 02:13:43.858054595 -0800
+@@ -4,8 +4,8 @@
+ rust_src, and converts Rust results back.
+ 
+ This module is the only place that knows about both the Python data model
+-(NetworkX graphs, Vehicle_Type / Port_Type / Depot objects, objective and constraint
+-classes) and the Rust interface.
++(NetworkX graphs, Vehicle_Type / Port_Type / Driver_Type / Depot objects,
++objective and constraint classes) and the Rust interface.
+ 
+ Usage:
+     from dbnsga.rust_bridge import (
+@@ -19,6 +19,7 @@
+         population_size=150, seed=0,
+         greedy=True,                                       # default
+         dirichlet_alpha_min=0.05, dirichlet_alpha_max=0.5, # defaults
++        same_depot=False,                                  # default
+         )
+     # ... or rebuilt from name-keyed solution dicts (Network.hot_start),
+     # e.g. the output of rust_pop_to_python_format():
+@@ -29,6 +30,7 @@
+         mutation_probability=0.01, crossover_probability=0.5, seed=0,
+         preserve_pareto=True, # default; False keeps no unmutated first front
+         notebook=False, # default; True shows progress in the notebook cell
++        same_depot=False, # default; True makes every tour return to its start depot
+         )
+     pop_dict = rust_pop_to_python_format(population, index_maps)
+ """
+@@ -47,6 +49,7 @@
+     'Capital_Cost':           'Capital',
+     'Operational_Cost':       'Operational',
+     'Minimize_Fleet_Portion': 'FleetPortion',
++    'Minimize_Trip_Portion':  'TripPortion',
+     'Total_Cost':             'TotalCost',
+ }
+ 
+@@ -107,7 +110,7 @@
+             distance_matrix[i, j] = attrs.get('distance', 0.0)
+ 
+     # -----------------------------------------------------------------------
+-    # 3. Vehicle and supply type index mappings
++    # 3. Vehicle, supply and driver type index mappings
+     # -----------------------------------------------------------------------
+     vehicle_type_names = list(network.vehicle_types.keys())
+     vt_name_to_idx     = {name: i for i, name in enumerate(vehicle_type_names)}
+@@ -115,6 +118,9 @@
+     supply_type_names = list(network.supply_types.keys())
+     st_name_to_idx    = {name: i for i, name in enumerate(supply_type_names)}
+ 
++    driver_type_names = list(network.driver_types.keys())
++    dt_name_to_idx    = {name: i for i, name in enumerate(driver_type_names)}
++
+     # -----------------------------------------------------------------------
+     # 4. Trip index mapping and attribute arrays
+     # -----------------------------------------------------------------------
+@@ -186,13 +192,16 @@
+     vt_resupply_rates    = np.zeros(n_vt, dtype=np.float64)
+     vt_consumptions      = np.zeros(n_vt, dtype=np.float64)
+     vt_availabilities    = np.zeros(n_vt, dtype=np.float64)
++    vt_owned             = np.zeros(n_vt, dtype=np.int64)
+     vt_fixed_costs       = np.zeros(n_vt, dtype=np.float64)
+     vt_unit_costs        = np.zeros(n_vt, dtype=np.float64)
+     vt_annual_costs      = np.zeros(n_vt, dtype=np.float64)
+     vt_service_periods   = np.zeros(n_vt, dtype=np.int64)
++    vt_divestment_costs  = np.zeros(n_vt, dtype=np.float64)
+     vt_operational_costs = np.zeros(n_vt, dtype=np.float64)
+     vt_sizes             = np.zeros(n_vt, dtype=np.float64)
+     vt_supply_type_indices = []  # list[list[int]]
++    vt_driver_type_indices = []  # list[list[int]]
+     vt_probabilities     = np.zeros(n_vt, dtype=np.float64)
+ 
+     for name, i in vt_name_to_idx.items():
+@@ -201,15 +210,20 @@
+         vt_resupply_rates[i]    = vt.resupply_rate
+         vt_consumptions[i]      = vt.consumption
+         vt_availabilities[i]    = vt.availability
++        vt_owned[i]             = vt.owned
+         vt_fixed_costs[i]       = vt.fixed_cost
+         vt_unit_costs[i]        = vt.unit_cost
+         vt_annual_costs[i]      = vt.annual_cost
+         vt_service_periods[i]   = vt.service_periods
++        vt_divestment_costs[i]  = vt.divestment_cost
+         vt_operational_costs[i] = vt.operational_cost
+         vt_sizes[i]             = vt.size
+         vt_supply_type_indices.append(
+             [st_name_to_idx[st] for st in vt.supply_types]
+         )
++        vt_driver_type_indices.append(
++            [dt_name_to_idx[dt] for dt in vt.driver_types]
++        )
+         vt_probabilities[i] = float(network.vehicle_type_probabilities[name])
+ 
+     # -----------------------------------------------------------------------
+@@ -220,10 +234,12 @@
+     st_operating_times   = np.zeros(n_st, dtype=np.float64)
+     st_efficiencies      = np.zeros(n_st, dtype=np.float64)
+     st_availabilities    = np.zeros(n_st, dtype=np.float64)
++    st_owned             = np.zeros(n_st, dtype=np.int64)
+     st_fixed_costs       = np.zeros(n_st, dtype=np.float64)
+     st_unit_costs        = np.zeros(n_st, dtype=np.float64)
+     st_annual_costs      = np.zeros(n_st, dtype=np.float64)
+     st_service_periods   = np.zeros(n_st, dtype=np.int64)
++    st_divestment_costs  = np.zeros(n_st, dtype=np.float64)
+     st_operational_costs = np.zeros(n_st, dtype=np.float64)
+     st_sizes             = np.zeros(n_st, dtype=np.float64)
+     st_probabilities     = np.zeros(n_st, dtype=np.float64)
+@@ -234,15 +250,42 @@
+         st_operating_times[i]   = st.operating_time
+         st_efficiencies[i]      = st.efficiency
+         st_availabilities[i]    = st.availability
++        st_owned[i]             = st.owned
+         st_fixed_costs[i]       = st.fixed_cost
+         st_unit_costs[i]        = st.unit_cost
+         st_annual_costs[i]      = st.annual_cost
+         st_service_periods[i]   = st.service_periods
++        st_divestment_costs[i]  = st.divestment_cost
+         st_operational_costs[i] = st.operational_cost
+         st_sizes[i]             = st.size
+         st_probabilities[i]     = float(network.supply_type_probabilities[name])
+ 
+     # -----------------------------------------------------------------------
++    # 8b. Driver type arrays (Driver_Type.availability and overhead_rate are
++    #     not used yet)
++    # -----------------------------------------------------------------------
++    n_dt = len(driver_type_names)
++    dt_driving_times   = np.zeros(n_dt, dtype=np.float64)
++    dt_total_times     = np.zeros(n_dt, dtype=np.float64)
++    dt_employed        = np.zeros(n_dt, dtype=np.int64)
++    dt_hiring_costs    = np.zeros(n_dt, dtype=np.float64)
++    dt_layoff_costs    = np.zeros(n_dt, dtype=np.float64)
++    dt_driving_costs   = np.zeros(n_dt, dtype=np.float64)
++    dt_service_periods = np.zeros(n_dt, dtype=np.int64)
++    dt_probabilities   = np.zeros(n_dt, dtype=np.float64)
++
++    for name, i in dt_name_to_idx.items():
++        dt = network.driver_types[name]
++        dt_driving_times[i]   = dt.driving_time
++        dt_total_times[i]     = dt.total_time
++        dt_employed[i]        = dt.employed
++        dt_hiring_costs[i]    = dt.hiring_cost
++        dt_layoff_costs[i]    = dt.layoff_cost
++        dt_driving_costs[i]   = dt.driving_cost
++        dt_service_periods[i] = dt.service_periods
++        dt_probabilities[i]   = float(network.driver_type_probabilities[name])
++
++    # -----------------------------------------------------------------------
+     # 9. Objective configuration
+     # -----------------------------------------------------------------------
+     objective_kinds                  = []
+@@ -320,13 +363,17 @@
+         depot_probabilities,
+         depot_vehicle_capacities, depot_port_capacities,
+         vt_energy_capacities, vt_resupply_rates, vt_consumptions, vt_availabilities,
+-        vt_fixed_costs, vt_unit_costs, vt_annual_costs,
+-        vt_service_periods, vt_operational_costs, vt_sizes, vt_supply_type_indices,
++        vt_owned, vt_fixed_costs, vt_unit_costs, vt_annual_costs,
++        vt_service_periods, vt_divestment_costs, vt_operational_costs, vt_sizes,
++        vt_supply_type_indices, vt_driver_type_indices,
+         vt_probabilities,
+         st_resupply_rates, st_operating_times, st_efficiencies, st_availabilities,
+-        st_fixed_costs, st_unit_costs, st_annual_costs,
+-        st_service_periods, st_operational_costs, st_sizes,
++        st_owned, st_fixed_costs, st_unit_costs, st_annual_costs,
++        st_service_periods, st_divestment_costs, st_operational_costs, st_sizes,
+         st_probabilities,
++        dt_driving_times, dt_total_times, dt_employed,
++        dt_hiring_costs, dt_layoff_costs, dt_driving_costs,
++        dt_service_periods, dt_probabilities,
+         objective_kinds, objective_params_list, objective_included_types,
+         objective_names,
+         fleet_portion_active, fleet_portion_included,
+@@ -345,6 +392,8 @@
+         'idx_to_vt_name': {v: k for k, v in vt_name_to_idx.items()},
+         'st_name_to_idx': st_name_to_idx,
+         'idx_to_st_name': {v: k for k, v in st_name_to_idx.items()},
++        'dt_name_to_idx': dt_name_to_idx,
++        'idx_to_dt_name': {v: k for k, v in dt_name_to_idx.items()},
+         'loc_to_idx':     loc_to_idx,
+         'idx_to_loc':     {v: k for k, v in loc_to_idx.items()},
+         # depot_order[depot_idx] → depot name
+@@ -355,6 +404,7 @@
+         'obj_names':      list(network.objectives.keys()),
+         'vt_names':       vehicle_type_names,
+         'st_names':       supply_type_names,
++        'dt_names':       driver_type_names,
+         'multi_depot':    rust_net.n_depots() > 1,
+     }
+ 
+@@ -363,7 +413,8 @@
+ def python_pop_to_rust_format(population, index_maps):
+     """
+     Convert Python solutions (Solution objects or dicts with the keys
+-    successors, vehicle_type, supply_type, depot) into the integer gene dicts
++    successors, vehicle_type, supply_type, start_depot, finish_depot,
++    driver_type and optionally same_depot) into the integer gene dicts
+     accepted by RustNetwork.hot_start(). Mirrors the inputs of
+     Network.hot_start(). `population` may be a list, or a dict of solutions
+     keyed by index as returned by rust_pop_to_python_format().
+@@ -376,18 +427,23 @@
+     idx_to_trip = index_maps['idx_to_trip']
+     vt_to_idx   = index_maps['vt_name_to_idx']
+     st_to_idx   = index_maps['st_name_to_idx']
++    dt_to_idx   = index_maps['dt_name_to_idx']
+     depot_idx   = index_maps['depot_to_idx']
+     n_trips     = index_maps['n_trips']
+ 
+-    def get(solution, key):
+-        return solution[key] if isinstance(solution, dict) else getattr(solution, key)
++    def get(solution, key, default=None):
++        if isinstance(solution, dict):
++            return solution.get(key, default)
++        return getattr(solution, key, default)
+ 
+     output = []
+     for solution in population:
+         successors   = get(solution, 'successors')
+         vehicle_type = get(solution, 'vehicle_type')
+         supply_type  = get(solution, 'supply_type')
+-        depot        = get(solution, 'depot')
++        start_depot  = get(solution, 'start_depot')
++        finish_depot = get(solution, 'finish_depot')
++        driver_type  = get(solution, 'driver_type')
+ 
+         trips = [idx_to_trip[i] for i in range(n_trips)]
+ 
+@@ -398,7 +454,10 @@
+             ],
+             'vehicle_type': [vt_to_idx[vehicle_type[t]] for t in trips],
+             'supply_type':  [st_to_idx[supply_type[t]] for t in trips],
+-            'depot':        [depot_idx[depot[t]] for t in trips],
++            'start_depot':  [depot_idx[start_depot[t]] for t in trips],
++            'finish_depot': [depot_idx[finish_depot[t]] for t in trips],
++            'driver_type':  [dt_to_idx[driver_type[t]] for t in trips],
++            'same_depot':   bool(get(solution, 'same_depot', False)),
+         })
+ 
+     return output
+@@ -412,8 +471,8 @@
+     ----------
+     rust_net : fleet_opt_core.RustNetwork
+     data : list or dict
+-        Solutions with the fields successors, vehicle_type, supply_type and
+-        depot, keyed by trip id with names as values (dbnsga's Solution
++        Solutions with the fields successors, vehicle_type, supply_type,
++        start_depot, finish_depot and driver_type, keyed by trip id with names as values (dbnsga's Solution
+         format), as Solution objects or dicts. A dict keyed by solution index,
+         as returned by rust_pop_to_python_format(), is also accepted.
+     index_maps : dict
+@@ -438,9 +497,9 @@
+     population : fleet_opt_core.RustPopulation
+         From rust_net.cold_start() or hot_start().
+     index_maps : dict
+-        From build_rust_network(). When given, the vehicle_counts and
+-        port_counts of each generation are keyed by type name, as in
+-        Network.optimize(), rather than by type index.
++        From build_rust_network(). When given, the vehicle_counts,
++        port_counts and driver_counts of each generation are keyed by type
++        name, as in Network.optimize(), rather than by type index.
+     notebook : bool
+         True draws the display in the notebook cell, False in the terminal.
+     progress_path : str
+@@ -449,7 +508,7 @@
+     disable_pb : bool
+         True shows no display.
+     **kwargs
+-        Other arguments of RustNetwork.optimize().
++        Other arguments of RustNetwork.optimize(), including same_depot.
+ 
+     Returns
+     -------
+@@ -469,13 +528,14 @@
+ 
+ def name_generation_counts(generations, index_maps):
+     """
+-    Key the vehicle_counts and port_counts of RustNetwork.optimize()
+-    generations by type name instead of type index, in place, as
++    Key the vehicle_counts, port_counts and driver_counts of
++    RustNetwork.optimize() generations by type name instead of type index, in place, as
+     Solution.statistics() does. Returns generations.
+     """
+ 
+     idx_to_vt = index_maps['idx_to_vt_name']
+     idx_to_st = index_maps['idx_to_st_name']
++    idx_to_dt = index_maps['idx_to_dt_name']
+ 
+     for generation in generations.values():
+         for statistics in generation.values():
+@@ -485,6 +545,9 @@
+             statistics['port_counts'] = {
+                 idx_to_st[i]: n for i, n in statistics['port_counts'].items()
+             }
++            statistics['driver_counts'] = {
++                idx_to_dt[i]: n for i, n in statistics['driver_counts'].items()
++            }
+ 
+     return generations
+ 
+@@ -496,18 +559,25 @@
+       successors  : trip idx → trip_id; values >= n_trips → 'depot'
+       vehicle_type: vt idx   → vehicle type name
+       supply_type : st idx   → supply type name
+-      depot       : depot idx → depot name
++      start_depot, finish_depot : depot idx → depot name
++      driver_type : dt idx   → driver type name
++      same_depot  : bool
+       fleet, reserve_fleet : {'vehicles': {depot name: [vehicle type names]},
+                               'ports': {depot name: [supply type names]}},
+                              as Solution.fleet / reserve_fleet
++      drivers     : {depot name: [driver type names]}, as Solution.roster
+     """
+ 
+     idx_to_trip = index_maps['idx_to_trip']
+     idx_to_vt   = index_maps['idx_to_vt_name']
+     idx_to_st   = index_maps['idx_to_st_name']
++    idx_to_dt   = index_maps['idx_to_dt_name']
+     depot_order = index_maps['depot_order']
+     n_trips     = index_maps['n_trips']
+ 
++    def by_trip(genes, names):
++        return {idx_to_trip[i]: names[g] for i, g in enumerate(genes)}
++
+     def fleet(rust_fleet):
+         return {
+             'vehicles': {
+@@ -526,15 +596,6 @@
+             idx_to_trip[i]: ('depot' if s >= n_trips else idx_to_trip[s])
+             for i, s in enumerate(sol['successors'])
+         }
+-        vehicle_type = {
+-            idx_to_trip[i]: idx_to_vt[v] for i, v in enumerate(sol['vehicle_type'])
+-        }
+-        supply_type = {
+-            idx_to_trip[i]: idx_to_st[v] for i, v in enumerate(sol['supply_type'])
+-        }
+-        depot = {
+-            idx_to_trip[i]: depot_order[d] for i, d in enumerate(sol['depot'])
+-        }
+         fitness = {
+             name: sol['fitness'][j] for j, name in enumerate(index_maps['obj_names'])
+         }
+@@ -545,11 +606,18 @@
+             'penalty':      sol['penalty'],
+             'fitness':      fitness,
+             'successors':   successors,
+-            'vehicle_type': vehicle_type,
+-            'supply_type':  supply_type,
+-            'depot':        depot,
++            'vehicle_type': by_trip(sol['vehicle_type'], idx_to_vt),
++            'supply_type':  by_trip(sol['supply_type'], idx_to_st),
++            'start_depot':  by_trip(sol['start_depot'], depot_order),
++            'finish_depot': by_trip(sol['finish_depot'], depot_order),
++            'driver_type':  by_trip(sol['driver_type'], idx_to_dt),
++            'same_depot':   sol['same_depot'],
+             'fleet':        fleet(sol['fleet']),
+             'reserve_fleet': fleet(sol['reserve_fleet']),
++            'drivers': {
++                depot_order[d]: [idx_to_dt[i] for i in items]
++                for d, items in enumerate(sol['drivers'])
++            },
+         }
+     return output
+ 
+@@ -579,7 +647,10 @@
+             successors=dict(data['successors']),
+             vehicle_type=dict(data['vehicle_type']),
+             supply_type=dict(data['supply_type']),
+-            depot=dict(data['depot']),
++            start_depot=dict(data['start_depot']),
++            finish_depot=dict(data['finish_depot']),
++            driver_type=dict(data['driver_type']),
++            same_depot=data['same_depot'],
+             )
+         solution.solve(network)
+         solution.evaluate(network)

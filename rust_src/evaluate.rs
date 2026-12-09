@@ -10,8 +10,19 @@
 // Capital costs, fleet portions and constraints use the whole fleet
 // (Solution.fleet_vehicles / fleet_ports), reserves included.
 //
-// Capital cost of a type with n items in the fleet (matching Python):
-//   fixed_cost + n × (unit_cost + Σ annual / (1+r)^p  for p in 1..service_periods-1)
+// Costs are equivalent periodic annuities (EPA) of net present values (NPV)
+// over each type's service_periods n, as Python's _epa():
+//   EPA = NPV / n                      if r = 0
+//   EPA = NPV × r / (1 − (1 + r)^−n)   otherwise
+//
+// Capital NPV of a vehicle or port type with c in the fleet and o owned
+// (matching Python's Capital_Cost):
+//   c > o: fixed_cost (only if o = 0)
+//          + (c − o) × (unit_cost + Σ annual_cost / (1+r)^p  for p in 0..n−1)
+//   c < o: (o − c) × divestment_cost
+//   c = o: 0
+// Drivers likewise: hiring_cost per driver above the employed count,
+// layoff_cost per driver below it.
 // =============================================================================
 
 use crate::types::*;
@@ -37,6 +48,9 @@ pub fn evaluate(data: &NetworkData, solution: &mut Solution) {
             ObjectiveKind::FleetPortion { included } => {
                 fleet_portion_cost(solution, included)
             }
+            ObjectiveKind::TripPortion { included } => {
+                trip_portion(solution, included)
+            }
             ObjectiveKind::TotalCost { schedules_per_period, discount_rate } => {
                 capital_cost(data, solution, *discount_rate)
                     + operational_cost(data, solution, *schedules_per_period, *discount_rate)
@@ -52,54 +66,107 @@ pub fn evaluate(data: &NetworkData, solution: &mut Solution) {
 }
 
 // ---------------------------------------------------------------------------
-// Capital_Cost — per type across the whole fleet: fixed_cost once for a type
-// in use, plus per item unit_cost and the discounted annual_cost of years
-// 1..service_periods-1.
+// EPA helpers. Mirror Python's _epa() and the NPV sums in objective.py.
+// ---------------------------------------------------------------------------
+
+/// Equivalent periodic annuity of `npv` over `n` periods at rate `r`.
+fn epa(npv: f64, r: f64, n: usize) -> f64 {
+    if r == 0.0 {
+        npv / n as f64
+    } else {
+        (npv * r) / (1.0 - (1.0 + r).powf(-(n as f64)))
+    }
+}
+
+/// NPV of `period_cost` paid in each of periods 0..n−1.
+fn npv_of_periods(period_cost: f64, r: f64, n: usize) -> f64 {
+    let d = 1.0 + r;
+    (0..n).fold(0.0, |npv, p| npv + period_cost / d.powf(p as f64))
+}
+
+// ---------------------------------------------------------------------------
+// Capital_Cost — per type, against the owned / employed counts: vehicles,
+// then ports, then drivers, each over every type in index order.
 // Mirrors Python's Capital_Cost.evaluate_solution()
 // ---------------------------------------------------------------------------
 
 fn capital_cost(data: &NetworkData, solution: &Solution, discount_rate: f64) -> f64 {
-    let d = 1.0 + discount_rate;
+    let r = discount_rate;
 
-    let vehicles = type_counts(&solution.fleet_vehicles, data.n_vehicle_types).into_iter()
-        .enumerate()
-        .filter(|&(_, count)| count > 0)
-        .map(|(vt_idx, count)| {
-            let vt = &data.vehicle_types[vt_idx];
-            capital_cost_of_type(vt.fixed_cost, vt.unit_cost, vt.annual_cost, vt.service_periods, count, d)
+    let vehicle_counts = type_counts(&solution.fleet_vehicles, data.n_vehicle_types);
+    let vehicles = data.vehicle_types.iter().zip(vehicle_counts)
+        .map(|(vt, count)| {
+            let npv = equipment_npv(
+                count, vt.owned, vt.fixed_cost, vt.unit_cost, vt.annual_cost,
+                vt.divestment_cost, vt.service_periods, r,
+            );
+            epa(npv, r, vt.service_periods)
         })
         .fold(0.0, |cost, type_cost| cost + type_cost);
 
-    let ports = type_counts(&solution.fleet_ports, data.n_supply_types).into_iter()
-        .enumerate()
-        .filter(|&(_, count)| count > 0)
-        .map(|(st_idx, count)| {
-            let pt = &data.supply_types[st_idx];
-            capital_cost_of_type(pt.fixed_cost, pt.unit_cost, pt.annual_cost, pt.service_periods, count, d)
+    let port_counts = type_counts(&solution.fleet_ports, data.n_supply_types);
+    let ports = data.supply_types.iter().zip(port_counts)
+        .map(|(pt, count)| {
+            let npv = equipment_npv(
+                count, pt.owned, pt.fixed_cost, pt.unit_cost, pt.annual_cost,
+                pt.divestment_cost, pt.service_periods, r,
+            );
+            epa(npv, r, pt.service_periods)
         })
         .fold(0.0, |cost, type_cost| cost + type_cost);
 
-    vehicles + ports
+    let driver_counts = type_counts(&solution.drivers, data.n_driver_types);
+    let drivers = data.driver_types.iter().zip(driver_counts)
+        .map(|(dt, count)| {
+            let net = count as i64 - dt.employed;
+            let npv = if net < 0 {
+                dt.layoff_cost * (-net) as f64
+            } else if net > 0 {
+                dt.hiring_cost * net as f64
+            } else {
+                0.0
+            };
+            epa(npv, r, dt.service_periods)
+        })
+        .fold(0.0, |cost, type_cost| cost + type_cost);
+
+    vehicles + ports + drivers
 }
 
-fn capital_cost_of_type(
+/// NPV of buying or divesting vehicles or ports of one type, given the
+/// whole-fleet count and the owned count.
+#[allow(clippy::too_many_arguments)]
+fn equipment_npv(
+    count:           usize,
+    owned:           i64,
     fixed_cost:      f64,
     unit_cost:       f64,
     annual_cost:     f64,
+    divestment_cost: f64,
     service_periods: usize,
-    count:           usize,
-    d:               f64,
+    r:               f64,
 ) -> f64 {
-    let mut cost_per_item = unit_cost;
-    for period in 1..service_periods {
-        cost_per_item += annual_cost / d.powi(period as i32);
+    let net = count as i64 - owned;
+
+    if net < 0 {
+        // Owned items to divest
+        divestment_cost * (-net) as f64
+    } else if net > 0 {
+        // Items to buy: unit cost, then annual costs in periods 0..n−1
+        let d = 1.0 + r;
+        let cost_per_item = (0..service_periods)
+            .fold(unit_cost, |cost, p| cost + annual_cost / d.powf(p as f64));
+        let fixed = if owned == 0 { fixed_cost } else { 0.0 };
+        fixed + cost_per_item * net as f64
+    } else {
+        0.0
     }
-    fixed_cost + cost_per_item * count as f64
 }
 
 // ---------------------------------------------------------------------------
-// Operational_Cost — NPV of time-based vehicle costs + energy-based port costs,
-//                    scaled by schedules_per_period.
+// Operational_Cost — EPA of time-based vehicle costs, energy-based port costs
+// and time-based driver costs, scaled by schedules_per_period. Each tour or
+// event's period cost is paid in periods 0..n−1 of its type's service life.
 // Mirrors Python's Operational_Cost.evaluate_solution()
 // ---------------------------------------------------------------------------
 
@@ -109,30 +176,34 @@ fn operational_cost(
     schedules_per_period: f64,
     discount_rate:        f64,
 ) -> f64 {
-    let mut cost = 0.0;
-    let d = 1.0 + discount_rate;
+    let r = discount_rate;
+    let item_epa = |period_cost: f64, n: usize| epa(npv_of_periods(period_cost, r, n), r, n);
 
     // Vehicle time costs
-    for tour in &solution.tours {
-        let vt = &data.vehicle_types[tour.vehicle_type_idx];
-        let period_cost = schedules_per_period * tour.duration * vt.operational_cost;
-        let sp = vt.service_periods;
-        for p in 0..sp {
-            cost += period_cost / d.powi(p as i32);
-        }
-    }
+    let vehicles = solution.tours.iter()
+        .map(|tour| {
+            let vt = &data.vehicle_types[tour.vehicle_type_idx];
+            item_epa(schedules_per_period * tour.duration * vt.operational_cost, vt.service_periods)
+        })
+        .fold(0.0, |cost, c| cost + c);
 
     // Port energy costs
-    for event in &solution.supply_events {
-        let pt = &data.supply_types[event.supply_type_idx];
-        let period_cost = schedules_per_period * event.energy * pt.operational_cost;
-        let sp = pt.service_periods;
-        for p in 0..sp {
-            cost += period_cost / d.powi(p as i32);
-        }
-    }
+    let ports = solution.supply_events.iter()
+        .map(|event| {
+            let pt = &data.supply_types[event.supply_type_idx];
+            item_epa(schedules_per_period * event.energy * pt.operational_cost, pt.service_periods)
+        })
+        .fold(0.0, |cost, c| cost + c);
 
-    cost
+    // Driver time costs
+    let drivers = solution.tours.iter()
+        .map(|tour| {
+            let dt = &data.driver_types[tour.driver_type_idx];
+            item_epa(schedules_per_period * tour.duration * dt.driving_cost, dt.service_periods)
+        })
+        .fold(0.0, |cost, c| cost + c);
+
+    vehicles + ports + drivers
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +232,26 @@ fn fleet_portion(solution: &Solution, included: &[usize]) -> Option<f64> {
 
 fn fleet_portion_cost(solution: &Solution, included: &[usize]) -> f64 {
     fleet_portion(solution, included).unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// TripPortion objective — fraction of trips served by tours whose vehicle
+// type is in `included`. Mirrors Python's Minimize_Trip_Portion. (A solution
+// with no tours is never evaluated, so total is never zero.)
+// ---------------------------------------------------------------------------
+
+fn trip_portion(solution: &Solution, included: &[usize]) -> f64 {
+    let mut total = 0usize;
+    let mut count = 0usize;
+
+    for tour in &solution.tours {
+        total += tour.trips.len();
+        if included.contains(&tour.vehicle_type_idx) {
+            count += tour.trips.len();
+        }
+    }
+
+    if total == 0 { 0.0 } else { count as f64 / total as f64 }
 }
 
 // ---------------------------------------------------------------------------

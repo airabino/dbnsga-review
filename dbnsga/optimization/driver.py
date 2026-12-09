@@ -9,6 +9,11 @@ class Driver_Type():
 		self.driving_time = kwargs.get('driving_time', np.inf)
 		self.total_time = kwargs.get('total_time', np.inf)
 
+		if self.total_time < self.driving_time:
+			### raise an exception here ###
+
+			self.total_time = self.driving_time
+
 		# Portion of time that the driver is available
 		self.availability = kwargs.get('availability', 1)
 

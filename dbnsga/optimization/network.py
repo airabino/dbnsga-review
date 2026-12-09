@@ -124,8 +124,10 @@ def population_to_dict(population):
             'successors': deepcopy(solution.successors),
             'start_depot': deepcopy(solution.start_depot),
             'finish_depot': deepcopy(solution.finish_depot),
+            'same_depot': deepcopy(solution.same_depot),
             'vehicle_type': deepcopy(solution.vehicle_type),
             'supply_type': deepcopy(solution.supply_type),
+            'driver_type': deepcopy(solution.driver_type),
             'tours': deepcopy(solution.tours),
             'supply_events': deepcopy(solution.supply_events),
             'fleet': deepcopy(solution.fleet),
@@ -300,7 +302,8 @@ class Network():
                     supply_type=deepcopy(solution['supply_type']),
                     start_depot=deepcopy(solution['start_depot']),
                     finish_depot=deepcopy(solution['finish_depot']),
-                    same_depot=deepcopy(solution['same_depot'])
+                    same_depot=deepcopy(solution['same_depot']),
+                    driver_type=deepcopy(solution['driver_type']),
                     )
                 )
 
@@ -323,6 +326,10 @@ class Network():
         improvement_threshold = kwargs.get('improvement_threshold', 0.)
         retries = kwargs.get('retries', 0)
         same_depot = kwargs.get('same_depot', False)
+
+        for solution in population:
+
+            solution.same_depot = same_depot
 
         if population_size % 2 != 0:
 

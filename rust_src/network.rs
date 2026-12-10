@@ -876,12 +876,13 @@ impl RustNetwork {
     // crossover_probability   : float — per-gene crossover rate
     // seed                    : int   — RNG seed (u64)
     // improvement_threshold   : float — early-stop threshold: the hypervolume of the
-    //                                   first front (rank 0) must exceed the best so
-    //                                   far by more than this fraction of it (default
-    //                                   0; 0.01 = 1%). With a single objective the
-    //                                   measure is the negated mean fitness instead.
+    //                                   first front (rank 0) must exceed the last
+    //                                   improvement by more than this fraction of it
+    //                                   (default 0; 0.01 = 1%), and be above 0. With a
+    //                                   single objective the measure is the negated
+    //                                   mean fitness instead, with no 0 floor.
     // retries                 : int   — consecutive generations allowed without
-    //                                   that improvement
+    //                                   that improvement (counted from the start)
     // min_iter                : int   — generations before early stopping applies
     // store                   : bool  — record per-generation statistics
     // store_interval          : int   — record every n-th generation

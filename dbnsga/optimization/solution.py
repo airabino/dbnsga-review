@@ -178,27 +178,52 @@ class Solution():
         if tours:
 
             tours = self._vehicle_assignment(network, tours)
+            
 
-            # if not self.same_depot:
+            if not self.same_depot:
 
-            #     vehicle_tours = defaultdict(list)
+                vehicle_tours = defaultdict(list)
 
-            #     for idx, tour in enumerate(tours):
+                for idx, tour in enumerate(tours):
 
-            #         vehicle_tours[tour['vehicle_idx']].append(idx)
+                    vehicle_tours[tour['vehicle_idx']].append(idx)
 
-            #     for tour_indices in vehicle_tours.values():
+                for tour_indices in vehicle_tours.values():
 
-            #         tours[tour_indices[-1]]['finish_depot'] = (
-            #             tours[tour_indices[0]]['start_depot']
-            #             )
+                    start = tours[tour_indices[0]]['start_depot']
+                    finish = tours[tour_indices[-1]]['finish_depot']
 
-            #         tours[tour_indices[-1]] = self._tour_information(
-            #             network,tours[tour_indices[-1]]
-            #             )
+                    if start != finish:
 
+                        ### Needs Improvement ###
+
+                        final_tour = tours[tour_indices[-1]]
+                        final_tour['finish_depot'] = start
+
+                        if network.lamarckian:
+                            for t in final_tour['trips']:
+
+                                self.finish_depot[t] = start
+
+                        final_tour = self._tour_information(network, final_tour)
+                        final_tour['energy'] = final_tour['vehicle'].energy(final_tour)
+
+                        if final_tour['energy'] > final_tour['vehicle'].energy_capacity:
+
+                            self.penalty = np.inf
+                            self.feasible = False
+                            return
+
+                        driver_type = network.driver_types[final_tour['driver_type']]
+
+                        if final_tour['duration'] > driver_type.driving_time:
+
+                            self.penalty = np.inf
+                            self.feasible = False
+                            return
+            
             tours = self._driver_assignment(network, tours)
-
+            
             # Recovering supply events
             supply_events = self._supply_events(tours)
             supply_events = self._port_assignment(network, supply_events)
@@ -209,7 +234,6 @@ class Solution():
 
             self.tours = tours
             self.supply_events = supply_events
-            # self.fleet = fleet
 
         else:
 
@@ -677,6 +701,56 @@ class Solution():
                         )
 
         return tours
+    
+    def _energy_feasible_tours(self, network, tour, vehicle_type_obj):
+
+        remove = []
+
+        trips = tour['trips']
+        tentative_tour_energy = tour['energy']
+
+        while tentative_tour_energy > vehicle_type_obj.energy_capacity:
+
+            if len(trips) <= 1:
+
+                break
+
+            tentative_tour = {
+                'trips': trips[:-1], 'start_depot': tour['start_depot'],
+                'finish_depot': tour['finish_depot']
+                }
+            tentative_tour = self._tour_information(network, tentative_tour)
+            tentative_tour_energy = vehicle_type_obj.energy(tentative_tour)
+
+            remove.append(trips[-1])
+            trips = trips[:-1]
+
+        return trips, remove[::-1]
+    
+    def _time_feasible_tours(self, network, tour, driver_type_obj):
+
+        remove = []
+
+        trips = tour['trips']
+        tentative_tour_duration = tour['duration']
+
+        while tentative_tour_duration > driver_type_obj.driving_time:
+
+            if len(trips) <= 1:
+
+                break
+
+            tentative_tour = {
+                'trips': trips[:-1], 'start_depot': tour['start_depot'],
+                'finish_depot': tour['finish_depot']
+                }
+            tentative_tour = self._tour_information(network, tentative_tour)
+            tentative_tour_duration = tentative_tour['duration']
+
+            remove.append(trips[-1])
+            trips = trips[:-1]
+
+        return trips, remove[::-1]
 
     def _voting(self, network, tours, **kwargs):
 
@@ -695,17 +769,19 @@ class Solution():
 
             _, tour = heappop(heap)
 
-            # print(tour)
+            ### Depot Assignment ###
 
             # Voting on depot
             trip_start_depots = [self.start_depot[t] for t in tour['trips']]
             selected_start_depot = most_common(trip_start_depots)
+
+            # if not 'start_depot' in tour:
             tour['start_depot'] = selected_start_depot
 
             if self.same_depot:
 
-                tour['finish_depot'] = tour['start_depot']
                 selected_finish_depot = selected_start_depot
+                tour['finish_depot'] = selected_finish_depot
 
             else:
 
@@ -722,12 +798,16 @@ class Solution():
             selected_vehicle_type_obj = network.vehicle_types[selected_vehicle_type]
 
             tour['vehicle_type'] = selected_vehicle_type
-            tour['energy'] = selected_vehicle_type_obj.consumption * tour['distance']
+            tour['energy'] = selected_vehicle_type_obj.energy(tour)
 
             # Feasibility checks
 
             # Checking tour energy feasibility
             if tour['energy'] > selected_vehicle_type_obj.energy_capacity:
+
+                # print('')
+                # print(tour['energy'] / 3.6e6,
+                # selected_vehicle_type_obj.energy_capacity / 3.6e6)
 
                 if len(tour['trips']) <= 1:
 
@@ -735,30 +815,14 @@ class Solution():
 
                     continue
 
-                remove = []
+                tour_0, tour_1 = self._energy_feasible_tours(
+                    network, tour, selected_vehicle_type_obj
+                    )
 
-                trips = tour['trips']
-                tentative_tour_energy = tour['energy']
+                # print(len(tour_0), len(tour_1))
 
-                while tentative_tour_energy > selected_vehicle_type_obj.energy_capacity:
-
-                    if len(trips) <= 1:
-
-                        break
-
-                    tentative_tour = {
-                        'trips': trips[:-1], 'start_depot': tour['start_depot'],
-                        'finish_depot': tour['finish_depot']
-                        }
-                    tentative_tour = self._tour_information(network, tentative_tour)
-                    tentative_tour_energy = (
-                        selected_vehicle_type_obj.consumption * tentative_tour['distance']
-                        )
-                    remove.append(trips[-1])
-                    trips = trips[:-1]
-
-                heappush(heap, (next(c), {'trips': trips}))
-                heappush(heap, (next(c), {'trips': remove[::-1]}))
+                heappush(heap, (next(c), {'trips': tour_0}))
+                heappush(heap, (next(c), {'trips': tour_1}))
 
                 continue
             
@@ -803,29 +867,12 @@ class Solution():
 
                     continue
 
-                remove = []
+                tour_0, tour_1 = self._time_feasible_tours(
+                    network, tour, selected_driver_type_obj
+                    )
 
-                trips = tour['trips']
-                tentative_tour_duration = tour['duration']
-
-                while tentative_tour_duration > selected_driver_type_obj.driving_time:
-
-                    if len(trips) <= 1:
-
-                        break
-
-                    tentative_tour = {
-                        'trips': trips[:-1], 'start_depot': tour['start_depot'],
-                        'finish_depot': tour['finish_depot']
-                        }
-                    tentative_tour = self._tour_information(network, tentative_tour)
-                    tentative_tour_duration = tentative_tour['duration']
-
-                    remove.append(trips[-1])
-                    trips = trips[:-1]
-
-                heappush(heap, (next(c), {'trips': trips}))
-                heappush(heap, (next(c), {'trips': remove[::-1]}))
+                heappush(heap, (next(c), {'trips': tour_0}))
+                heappush(heap, (next(c), {'trips': tour_1}))
 
                 continue
 
@@ -851,7 +898,7 @@ class Solution():
             
         return feasible_tours
     
-    def _vehicle_assignment(self, network, tours, **kwargs):
+    def _vehicle_assignment(self, network, tours, completed = [], **kwargs):
 
         # Finding the earliest tour start time
         schedule_start = min([t['start'] for t in tours])
@@ -1177,7 +1224,6 @@ class Solution():
         )
 
         duration = 0
-        service_duration = 0
         distance = 0
 
         # First_depot_leg
@@ -1188,7 +1234,6 @@ class Solution():
         distance += locations._adj[s_location][t_location].get('distance', 0)
 
         duration += trips._node[tour_trips[0]].get('duration', 0)
-        service_duration += trips._node[tour_trips[0]].get('duration', 0)
         distance += trips._node[tour_trips[0]].get('distance', 0)
 
         # Trips
@@ -1201,7 +1246,6 @@ class Solution():
             distance += locations._adj[s_location][t_location].get('distance', 0)
 
             duration += trips._node[t].get('duration', 0)
-            service_duration += trips._node[t].get('duration', 0)
             distance += trips._node[t].get('distance', 0)
 
         # Second_depot_leg
@@ -1215,7 +1259,6 @@ class Solution():
         tour['finish'] = tour_start + duration
         tour['distance'] = distance
         tour['duration'] = duration
-        tour['nsd'] = duration - service_duration
 
         return tour
     

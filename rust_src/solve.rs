@@ -1,5 +1,5 @@
 // =============================================================================
-// solve.rs — Seven-stage solve pipeline.
+// solve.rs — Eight-stage solve pipeline.
 //
 // Converts the gene arrays (successors, vehicle_type, supply_type,
 // start_depot, finish_depot, driver_type) stored in a Solution into
@@ -14,17 +14,20 @@
 //                            voted vehicle type may not serve, or are longer
 //                            than the voted driver type's driving_time
 //   3. assign_vehicles     — assign physical vehicles
-//   4. assign_drivers      — assign drivers
-//   5. build_supply_events — derive inter-tour charging/fueling events
-//   6. assign_ports        — assign charging ports
-//   7. assign_fleet        — add reserve vehicles and ports to the fleet
+//   4. return_to_home_depot — end each vehicle's day at the depot it started
+//                            at (unless same_depot)
+//   5. assign_drivers      — assign drivers
+//   6. build_supply_events — derive inter-tour charging/fueling events
+//   7. assign_ports        — assign charging ports
+//   8. assign_fleet        — add reserve vehicles and ports to the fleet
 //
 // Tours may finish at a different depot from the one they start at; vehicles
-// and drivers are then available at the finish depot, and a vehicle may end
-// the day away from the depot it started at.
+// and drivers are then available at the finish depot. Each vehicle's last
+// tour is then sent back to the depot of its first tour.
 //
 // Mirrors Python's Solution.solve() → _tours / _voting (incl. _tour_information)
-// / _vehicle_assignment / _driver_assignment / _supply_events /
+// / _vehicle_assignment / final-depot correction / _driver_assignment /
+// _supply_events /
 // _port_assignment / _fleet pipeline in dbnsga/optimization/solution.py.
 // =============================================================================
 
@@ -62,8 +65,9 @@ impl Ord for OrdF64 {
 /// Run the full solve pipeline on `solution`.
 ///
 /// A trip that cannot be served even on its own is dropped and makes
-/// solution.penalty infinite. If no tours are left, solution.feasible is set
-/// to false and solving stops; optimize() discards such solutions.
+/// solution.penalty infinite. If no tours are left, or a vehicle cannot get
+/// back to the depot it started at, solution.feasible is set to false and
+/// solving stops; optimize() discards such solutions.
 pub fn solve(data: &NetworkData, solution: &mut Solution) {
     solution.clear_solved_state();
 
@@ -82,16 +86,27 @@ pub fn solve(data: &NetworkData, solution: &mut Solution) {
     // Stage 3: assign physical vehicles
     let tours = assign_vehicles(data, solution, tours);
 
-    // Stage 4: assign drivers
+    // Stage 4: return each vehicle's last tour to the depot the vehicle
+    // started at; stop if that makes the tour infeasible
+    let tours = match return_to_home_depot(data, solution, tours) {
+        Some(tours) => tours,
+        None => {
+            solution.penalty  = f64::INFINITY;
+            solution.feasible = false;
+            return;
+        }
+    };
+
+    // Stage 5: assign drivers
     let tours = assign_drivers(data, solution, tours);
 
-    // Stage 5: derive inter-tour supply events
+    // Stage 6: derive inter-tour supply events
     let supply_events = build_supply_events(&tours);
 
-    // Stage 6: assign charging ports
+    // Stage 7: assign charging ports
     let supply_events = assign_ports(data, solution, supply_events);
 
-    // Stage 7: whole fleet, with reserves
+    // Stage 8: whole fleet, with reserves
     assign_fleet(data, solution);
 
     solution.tours = tours;
@@ -498,7 +513,70 @@ fn assign_vehicles(data: &NetworkData, solution: &mut Solution, mut tours: Vec<T
 }
 
 // ---------------------------------------------------------------------------
-// Stage 4 — assign_drivers
+// Stage 4 — return_to_home_depot
+//
+// Skipped when solution.same_depot is set. Otherwise, for each vehicle (in
+// order of first use), if its last tour finishes at a different depot from
+// the one its first tour started at, that last tour's finish depot becomes
+// the first tour's start depot, and its information and energy are
+// recomputed. If lamarckian, the tour's trips get the new finish depot in
+// their finish_depot genes.
+//
+// Returns None if a recomputed tour uses more energy than its vehicle type's
+// energy_capacity or takes longer than its driver type's driving_time; the
+// caller then makes the solution infeasible.
+// Mirrors the final-depot correction in Python's Solution.solve().
+// ---------------------------------------------------------------------------
+
+fn return_to_home_depot(data: &NetworkData, solution: &mut Solution, mut tours: Vec<Tour>) -> Option<Vec<Tour>> {
+    if solution.same_depot {
+        return Some(tours);
+    }
+
+    // first_last[vehicle_instance_idx] = (first tour index, last tour index).
+    // Vehicle instances are numbered in order of first use.
+    let n_vehicles = tours.iter().map(|t| t.vehicle_instance_idx + 1).max().unwrap_or(0);
+    let mut first_last: Vec<Option<(usize, usize)>> = vec![None; n_vehicles];
+    for (idx, tour) in tours.iter().enumerate() {
+        let entry = &mut first_last[tour.vehicle_instance_idx];
+        *entry = match *entry {
+            Some((first, _)) => Some((first, idx)),
+            None             => Some((idx, idx)),
+        };
+    }
+
+    for (first, last) in first_last.into_iter().flatten() {
+        let home = tours[first].start_depot_idx;
+        if tours[last].finish_depot_idx == home {
+            continue;
+        }
+
+        let tour = &mut tours[last];
+        tour.finish_depot_idx = home;
+
+        if data.lamarckian {
+            for &trip in &tour.trips {
+                solution.finish_depot[trip] = home;
+            }
+        }
+
+        compute_tour_info(data, tour);
+        let vt = &data.vehicle_types[tour.vehicle_type_idx];
+        tour.energy = vt.energy(tour.distance);
+
+        if tour.energy > vt.energy_capacity {
+            return None;
+        }
+        if tour.duration > data.driver_types[tour.driver_type_idx].driving_time {
+            return None;
+        }
+    }
+
+    Some(tours)
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5 — assign_drivers
 //
 // Processes tours in departure-time order. For each tour, looks for a driver
 // of the tour's driver type at its start depot, in order of availability
@@ -596,7 +674,7 @@ fn assign_drivers(data: &NetworkData, solution: &mut Solution, mut tours: Vec<To
 }
 
 // ---------------------------------------------------------------------------
-// Stage 5 — build_supply_events
+// Stage 6 — build_supply_events
 //
 // Groups completed tours by vehicle_instance_idx. For each vehicle, generates
 // one supply event per inter-tour gap and one final event after the last tour
@@ -658,7 +736,7 @@ fn build_supply_events(tours: &[Tour]) -> Vec<SupplyEvent> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 6 — assign_ports
+// Stage 7 — assign_ports
 //
 // Processes supply events in latest_finish order (most urgent first).
 // Reuses the earliest-available port of the correct type at the event's depot
@@ -739,7 +817,7 @@ fn assign_ports(
 }
 
 // ---------------------------------------------------------------------------
-// Stage 7 — assign_fleet
+// Stage 8 — assign_fleet
 //
 // The whole fleet is the vehicles and ports assigned above plus reserves.
 // Each type needs ceil(count × (1 − availability)) reserves, counted across

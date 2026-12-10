@@ -352,6 +352,7 @@ class Network():
         generations = {0: self.statistics(population)}
 
         retries_used = 0
+        target_hypervolume = -np.inf
 
         print('')
         print('Optimizing')
@@ -424,6 +425,23 @@ class Network():
 
             current_hypervolume = self.compute_hypervolume(population, reference_point)
 
+            improved = current_hypervolume > target_hypervolume
+            if not self.single_objective:
+                improved = improved and current_hypervolume > 0
+
+            if improved:
+
+                best_hypervolume = current_hypervolume
+                retries_used = 0
+                target_hypervolume = (
+                    current_hypervolume + improvement_threshold *
+                    np.abs(current_hypervolume)
+                    )
+
+            else:
+
+                retries_used += 1
+
             if store:
                 if (idx + 1) % store_interval == 0:
 
@@ -435,19 +453,21 @@ class Network():
                 number of iterations
                 '''
 
-                retry = (
-                    best_hypervolume + improvement_threshold * abs(best_hypervolume) >=
-                    current_hypervolume
-                    )
-                best_hypervolume = max([current_hypervolume, best_hypervolume])
 
-                if retry:
 
-                    retries_used += 1
+                # retry = (
+                #     best_hypervolume + improvement_threshold * abs(best_hypervolume) >=
+                #     current_hypervolume
+                #     )
+                # best_hypervolume = max([current_hypervolume, best_hypervolume])
 
-                else:
+                # if retry:
 
-                    retries_used = 0
+                #     retries_used += 1
+
+                # else:
+
+                #     retries_used = 0
 
                 tracker.converged = retries_used > retries
 

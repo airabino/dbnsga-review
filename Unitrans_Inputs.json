@@ -107,7 +107,7 @@
             "driver_types": ["Driver", "Trainee"],
             "energy_capacity": 4500000000.0,
             "resupply_rate": 6249000.0,
-            "consumption": 188910.0,
+            "consumption": 8892.0,
             "fixed_cost": 0,
             "unit_cost": 1569126,
             "annual_cost": 69037,

@@ -14,9 +14,6 @@ class Driver_Type():
 
 			self.total_time = self.driving_time
 
-		# Portion of time that the driver is available
-		self.availability = kwargs.get('availability', 1)
-
 		# Number of type currently employed
 		self.employed = kwargs.get('employed', 0)
 

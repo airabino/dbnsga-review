@@ -619,8 +619,9 @@ pub struct OptimizeResult {
 /// over unmutated. When `mutation_probability` is 0,
 /// the whole population is carried over.
 ///
-/// The run stops early when the hypervolume of the first front stops
-/// improving (see `improvement_threshold` / `retries` in the loop).
+/// The run stops early when the hypervolume of the first front has not risen
+/// by a fraction `improvement_threshold` for more than `retries` generations
+/// (counted from the start, checked from `min_iter`; see the loop).
 ///
 /// `progress` optionally records each generation for the progress tracker.
 #[allow(clippy::too_many_arguments)]
@@ -665,6 +666,8 @@ pub fn optimize<R: Rng>(
 
     // ---- generation loop ---------------------------------------------------
     let mut retries_used      = 0usize;
+    // Hypervolume a generation must exceed to count as an improvement
+    let mut target_hypervolume = f64::NEG_INFINITY;
     // Fixed for the whole run, so hypervolumes of different generations compare
     let reference_point      = population_reference_point(&population);
     let mut best_hypervolume =
@@ -748,24 +751,31 @@ pub fn optimize<R: Rng>(
             generation_stats.push(GenerationStats::capture(data, idx + 1, &population));
         }
 
-        // Mirrors Python's early termination: once idx >= min_iter, if the
-        // hypervolume of the first front (see compute_hypervolume; mean fitness
-        // for a single objective) does not exceed the best so far
-        // (starting with that of the initial population) by more than
-        // a fraction improvement_threshold of it, increment retries_used,
-        // otherwise reset it to 0; if retries_used > retries, stop early.
-        if idx >= min_iter {
+        // Mirrors Python's early termination. Every generation, the
+        // hypervolume of the first front (see compute_hypervolume; minus the
+        // mean fitness for a single objective) is compared with a target,
+        // starting at −∞. If it exceeds the target (and, with several
+        // objectives, is above 0), it becomes the best hypervolume, retries_used
+        // is reset to 0 and the target moves to a fraction
+        // improvement_threshold above it; otherwise retries_used is
+        // incremented. Once idx >= min_iter, the run stops if
+        // retries_used > retries.
+        let mut improved = current_hypervolume > target_hypervolume;
+        if !single_objective {
+            improved = improved && current_hypervolume > 0.0;
+        }
+
+        if improved {
+            best_hypervolume = current_hypervolume;
+            retries_used = 0;
             // abs(): the single-objective measure is usually negative
-            let retry = best_hypervolume + improvement_threshold * best_hypervolume.abs()
-                >= current_hypervolume;
-            best_hypervolume = best_hypervolume.max(current_hypervolume);
+            target_hypervolume =
+                current_hypervolume + improvement_threshold * current_hypervolume.abs();
+        } else {
+            retries_used += 1;
+        }
 
-            if retry {
-                retries_used += 1;
-            } else {
-                retries_used = 0;
-            }
-
+        if idx >= min_iter {
             converged = retries_used > retries;
         }
 

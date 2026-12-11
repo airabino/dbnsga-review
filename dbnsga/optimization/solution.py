@@ -230,7 +230,6 @@ class Solution():
 
             # Required Fleet
             self.fleet, self.reserve_fleet = self._fleet(network)
-            self.roster = {k: [d.type for d in v] for k, v in self.drivers.items()}
 
             self.tours = tours
             self.supply_events = supply_events
@@ -267,7 +266,7 @@ class Solution():
                 Counter([vi for d, v in self.fleet['ports'].items() for vi in v])
                 ),
             'driver_counts': dict(
-                Counter([vi for d, v in self.roster.items() for vi in v])
+                Counter([vi for d, v in self.fleet['drivers'].items() for vi in v])
                 ),
         }
 
@@ -1269,6 +1268,7 @@ class Solution():
             'vehicles': {d: [v.type for v in self.vehicles[d]] \
                 for d in network.depot_names},
             'ports': {d: [v.type for v in self.ports[d]] for d in network.depot_names},
+            'drivers': {d: [v.type for v in self.drivers[d]] for d in network.depot_names},
             }
 
         # Space allocated at each depot

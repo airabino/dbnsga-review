@@ -278,9 +278,11 @@ pub enum ObjectiveKind {
         schedules_per_period: f64,
         discount_rate: f64,
     },
-    /// Fraction of the whole fleet (reserves included) whose vehicle type is
-    /// in `included`. Mirrors Python's Minimize_Fleet_Portion.
+    /// Fraction of one part of the fleet (`fleet`) whose type is in
+    /// `included` (vehicle, supply or driver type indices to match).
+    /// Mirrors Python's Minimize_Fleet_Portion.
     FleetPortion {
+        fleet: FleetKind,
         included: Vec<usize>,
     },
     /// Fraction of trips served by tours whose vehicle type is in
@@ -295,6 +297,19 @@ pub enum ObjectiveKind {
     },
 }
 
+/// Which part of Solution.fleet a fleet portion counts (Python's `fleet`
+/// argument of Fleet_Portion / Minimize_Fleet_Portion).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FleetKind {
+    /// Whole vehicle fleet, reserves included (Solution.fleet_vehicles).
+    #[default]
+    Vehicles,
+    /// Whole port fleet, reserves included (Solution.fleet_ports).
+    Ports,
+    /// Drivers (Solution.drivers); drivers have no reserve.
+    Drivers,
+}
+
 /// Active constraint configuration for a run.
 ///
 /// Mirrors Python's penalty-based constraints (dbnsga/optimization/constraint.py):
@@ -304,7 +319,9 @@ pub enum ObjectiveKind {
 pub struct ConstraintConfig {
     /// True if a Fleet_Portion constraint is present.
     pub fleet_portion_active: bool,
-    /// Vehicle type indices that count toward the fleet portion.
+    /// Part of the fleet the constraint counts.
+    pub fleet_portion_fleet: FleetKind,
+    /// Type indices (of that part of the fleet) that count toward the portion.
     pub fleet_portion_included: Vec<usize>,
     /// Minimum fraction of total fleet that must be of an included type.
     pub fleet_portion_min: f64,

@@ -108,7 +108,6 @@ def routing(network, graph):
 
     return list(tours.values())
     
-
 tours = population[0].tours
 graph = tours_graph(network, tours)
 

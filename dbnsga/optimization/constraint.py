@@ -13,10 +13,38 @@ class Constraint():
 
         return 0
 
+# class Roster_Portion(Constraint):
+
+#     def __init__(self, included=[], portion=0, penalty=1, **kwargs):
+
+#         self.included = included
+#         self.portion = portion
+#         self.penalty = penalty
+
+#     def evaluate(self, network, solution):
+
+#         n_included = 0
+#         n_total = 0
+
+#         for depot, drivers in solution.roster.items():
+
+#             for driver in drivers:
+
+#                 n_total += 1
+
+#                 if driver in self.included:
+
+#                     n_included += 1
+
+#         compliant = n_included / n_total >= self.portion
+
+#         return self.penalty * (not compliant)
+
 class Fleet_Portion(Constraint):
 
-    def __init__(self, included=[], portion=0, penalty=1, **kwargs):
+    def __init__(self, fleet='vehicles', included=[], portion=0, penalty=1, **kwargs):
 
+        self.fleet = fleet # vehicles, ports, drivers
         self.included = included
         self.portion = portion
         self.penalty = penalty
@@ -26,7 +54,7 @@ class Fleet_Portion(Constraint):
         n_included = 0
         n_total = 0
 
-        for depot, vehicles in solution.fleet['vehicles'].items():
+        for depot, vehicles in solution.fleet[self.fleet].items():
 
             for vehicle in vehicles:
 

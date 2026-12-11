@@ -288,9 +288,27 @@ def build_rust_network(network):
     # -----------------------------------------------------------------------
     # 9. Objective configuration
     # -----------------------------------------------------------------------
+    # Type name → index for each part of the fleet that Fleet_Portion /
+    # Minimize_Fleet_Portion can count (their `fleet` argument)
+    fleet_name_to_idx = {
+        'vehicles': vt_name_to_idx,
+        'ports':    st_name_to_idx,
+        'drivers':  dt_name_to_idx,
+    }
+
+    def fleet_of(obj):
+        fleet = getattr(obj, 'fleet', 'vehicles')
+        if fleet not in fleet_name_to_idx:
+            raise ValueError(
+                f"Unknown fleet '{fleet}' in {type(obj).__name__}. "
+                f"Valid fleets: {list(fleet_name_to_idx)}"
+            )
+        return fleet
+
     objective_kinds                  = []
     objective_params_list            = []
     objective_included_types         = []
+    objective_fleets                 = []
     objective_names                  = list(network.objectives.keys())
 
     for obj in network.objectives.values():
@@ -301,19 +319,26 @@ def build_rust_network(network):
                 f"Objective class '{class_name}' is not supported by the Rust core. "
                 f"Supported: {list(_OBJECTIVE_KIND_MAP.keys())}"
             )
+        # Minimize_Fleet_Portion's included names are types of its fleet;
+        # Minimize_Trip_Portion's are vehicle types
+        fleet = fleet_of(obj) if kind == 'FleetPortion' else 'vehicles'
+        name_to_idx = fleet_name_to_idx[fleet]
+
         objective_kinds.append(kind)
         objective_params_list.append(_objective_params(obj))
         objective_included_types.append([
-            vt_name_to_idx[name]
+            name_to_idx[name]
             for name in getattr(obj, 'included', [])
-            if name in vt_name_to_idx
+            if name in name_to_idx
         ])
+        objective_fleets.append(fleet)
 
     # -----------------------------------------------------------------------
     # 10. Constraint configuration (penalty-based, dbnsga/optimization/constraint.py)
     #     At most one constraint of each class is supported.
     # -----------------------------------------------------------------------
     fleet_portion_active   = False
+    fleet_portion_fleet    = 'vehicles'
     fleet_portion_included = []
     fleet_portion_min      = 0.0
     fleet_portion_penalty  = 0.0
@@ -338,10 +363,12 @@ def build_rust_network(network):
 
         if class_name == 'Fleet_Portion':
             fleet_portion_active   = True
+            fleet_portion_fleet    = fleet_of(constraint)
+            name_to_idx            = fleet_name_to_idx[fleet_portion_fleet]
             fleet_portion_included = [
-                vt_name_to_idx[name]
+                name_to_idx[name]
                 for name in constraint.included
-                if name in vt_name_to_idx
+                if name in name_to_idx
             ]
             fleet_portion_min     = float(constraint.portion)
             fleet_portion_penalty = float(constraint.penalty)
@@ -375,8 +402,8 @@ def build_rust_network(network):
         dt_hiring_costs, dt_layoff_costs, dt_driving_costs,
         dt_service_periods, dt_probabilities,
         objective_kinds, objective_params_list, objective_included_types,
-        objective_names,
-        fleet_portion_active, fleet_portion_included,
+        objective_fleets, objective_names,
+        fleet_portion_active, fleet_portion_fleet, fleet_portion_included,
         fleet_portion_min, fleet_portion_penalty,
         depot_capacity_active, depot_capacity_penalty,
         bool(network.lamarckian),
@@ -563,9 +590,11 @@ def rust_pop_to_python_format(rust_population, index_maps):
       driver_type : dt idx   → driver type name
       same_depot  : bool
       fleet, reserve_fleet : {'vehicles': {depot name: [vehicle type names]},
-                              'ports': {depot name: [supply type names]}},
+                              'ports': {depot name: [supply type names]},
+                              'drivers': {depot name: [driver type names]}
+                              (fleet only)},
                              as Solution.fleet / reserve_fleet
-      drivers     : {depot name: [driver type names]}, as Solution.roster
+      drivers     : {depot name: [driver type names]}, as Solution.drivers
     """
 
     idx_to_trip = index_maps['idx_to_trip']
@@ -579,7 +608,7 @@ def rust_pop_to_python_format(rust_population, index_maps):
         return {idx_to_trip[i]: names[g] for i, g in enumerate(genes)}
 
     def fleet(rust_fleet):
-        return {
+        converted = {
             'vehicles': {
                 depot_order[d]: [idx_to_vt[v] for v in items]
                 for d, items in enumerate(rust_fleet['vehicles'])
@@ -589,6 +618,13 @@ def rust_pop_to_python_format(rust_population, index_maps):
                 for d, items in enumerate(rust_fleet['ports'])
             },
         }
+        # Only the whole fleet has drivers; the reserve fleet has none
+        if 'drivers' in rust_fleet:
+            converted['drivers'] = {
+                depot_order[d]: [idx_to_dt[i] for i in items]
+                for d, items in enumerate(rust_fleet['drivers'])
+            }
+        return converted
 
     output = {}
     for sol_idx, sol in enumerate(rust_population):

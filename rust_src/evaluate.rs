@@ -8,7 +8,8 @@
 // satisfied) that is summed into Solution.penalty.
 //
 // Capital costs, fleet portions and constraints use the whole fleet
-// (Solution.fleet_vehicles / fleet_ports), reserves included.
+// (Solution.fleet_vehicles / fleet_ports), reserves included, and the drivers
+// (Solution.drivers), which have no reserve.
 //
 // Costs are equivalent periodic annuities (EPA) of net present values (NPV)
 // over each type's service_periods n, as Python's _epa():
@@ -45,8 +46,8 @@ pub fn evaluate(data: &NetworkData, solution: &mut Solution) {
             ObjectiveKind::Operational { schedules_per_period, discount_rate } => {
                 operational_cost(data, solution, *schedules_per_period, *discount_rate)
             }
-            ObjectiveKind::FleetPortion { included } => {
-                fleet_portion_cost(solution, included)
+            ObjectiveKind::FleetPortion { fleet, included } => {
+                fleet_portion_cost(solution, *fleet, included)
             }
             ObjectiveKind::TripPortion { included } => {
                 trip_portion(solution, included)
@@ -207,20 +208,26 @@ fn operational_cost(
 }
 
 // ---------------------------------------------------------------------------
-// Fraction of the whole fleet (across all depots, reserves included) whose
-// vehicle type is in `included`. Returns None for an empty fleet (Python
-// divides by zero). Shared by the FleetPortion objective and the
-// Fleet_Portion constraint.
+// Fraction of one part of the fleet (across all depots) whose type is in
+// `included`: vehicles or ports (reserves included), or drivers. Returns None
+// for an empty fleet (Python divides by zero). Shared by the FleetPortion
+// objective and the Fleet_Portion constraint.
 // ---------------------------------------------------------------------------
 
-fn fleet_portion(solution: &Solution, included: &[usize]) -> Option<f64> {
-    let total: usize = solution.fleet_vehicles.iter().map(|v| v.len()).sum();
+fn fleet_portion(solution: &Solution, fleet: FleetKind, included: &[usize]) -> Option<f64> {
+    let items = match fleet {
+        FleetKind::Vehicles => &solution.fleet_vehicles,
+        FleetKind::Ports    => &solution.fleet_ports,
+        FleetKind::Drivers  => &solution.drivers,
+    };
+
+    let total: usize = items.iter().map(|v| v.len()).sum();
     if total == 0 {
         return None;
     }
 
-    let count: usize = solution.fleet_vehicles.iter().flatten()
-        .filter(|&&vt_idx| included.contains(&vt_idx))
+    let count: usize = items.iter().flatten()
+        .filter(|&&type_idx| included.contains(&type_idx))
         .count();
 
     Some(count as f64 / total as f64)
@@ -230,8 +237,8 @@ fn fleet_portion(solution: &Solution, included: &[usize]) -> Option<f64> {
 // FleetPortion objective. Mirrors Python's Minimize_Fleet_Portion.
 // ---------------------------------------------------------------------------
 
-fn fleet_portion_cost(solution: &Solution, included: &[usize]) -> f64 {
-    fleet_portion(solution, included).unwrap_or(0.0)
+fn fleet_portion_cost(solution: &Solution, fleet: FleetKind, included: &[usize]) -> f64 {
+    fleet_portion(solution, fleet, included).unwrap_or(0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,8 +262,9 @@ fn trip_portion(solution: &Solution, included: &[usize]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Fleet_Portion constraint — penalty if the fraction of the fleet that is an
-// "included" type is below fleet_portion_min.
+// Fleet_Portion constraint — penalty if the fraction of the chosen part of the
+// fleet (vehicles, ports or drivers) that is an "included" type is below
+// fleet_portion_min.
 // Mirrors Python's Fleet_Portion.evaluate().
 // ---------------------------------------------------------------------------
 
@@ -266,7 +274,7 @@ fn fleet_portion_penalty(data: &NetworkData, solution: &Solution) -> f64 {
         return 0.0;
     }
 
-    match fleet_portion(solution, &c.fleet_portion_included) {
+    match fleet_portion(solution, c.fleet_portion_fleet, &c.fleet_portion_included) {
         Some(portion) if portion < c.fleet_portion_min => c.fleet_portion_penalty,
         _ => 0.0,
     }

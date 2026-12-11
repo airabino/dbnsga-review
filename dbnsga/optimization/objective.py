@@ -205,7 +205,7 @@ class Capital_Cost(Objective):
 
         driver_type_counts = {d: 0 for d in network.driver_types.keys()}
 
-        for depot, drivers in solution.roster.items():
+        for depot, drivers in solution.fleet['drivers'].items():
             for driver in drivers:
 
                 driver_type_counts[driver] += 1
@@ -343,8 +343,9 @@ class Minimize_Fleet_Portion(Objective):
     '''
     Calculates the portion of vehicles defined in 'included' argument and returns as cost.
     '''
-    def __init__(self, **kwargs):
+    def __init__(self, fleet='vehicles', **kwargs):
 
+        self.fleet = fleet # vehicles, ports, drivers
         self.included = kwargs.get('included', [])
     
     def evaluate_solution(self, network, solution):
@@ -354,7 +355,7 @@ class Minimize_Fleet_Portion(Objective):
         n_included = 0
         n_total = 0
 
-        for depot, vehicles in solution.fleet['vehicles'].items():
+        for depot, vehicles in solution.fleet[self.fleet].items():
 
             for vehicle in vehicles:
 

@@ -93,13 +93,19 @@ impl RustNetwork {
     ///   objective_kinds: list[str]  — "Capital", "Operational", "FleetPortion",
     ///     "TripPortion", "TotalCost"
     ///   objective_params: list[dict[str, float]]  — per-objective numeric parameters
-    ///   objective_included_types: list[list[int]]  — per-objective vehicle type
-    ///     indices; only meaningful for "FleetPortion" and "TripPortion" (empty
-    ///     list otherwise)
+    ///   objective_included_types: list[list[int]]  — per-objective type
+    ///     indices; only meaningful for "FleetPortion" (indices of the types in
+    ///     objective_fleets) and "TripPortion" (vehicle type indices); empty
+    ///     list otherwise
+    ///   objective_fleets: list[str]  — per-objective part of the fleet a
+    ///     "FleetPortion" counts: "vehicles", "ports" or "drivers" (ignored for
+    ///     other kinds)
     ///   objective_names: list[str]
     ///
     /// Constraint configuration (penalties are added to Solution.penalty):
-    ///   fleet_portion_active: bool, fleet_portion_included: list[int],
+    ///   fleet_portion_active: bool,
+    ///   fleet_portion_fleet: str ("vehicles", "ports" or "drivers"),
+    ///   fleet_portion_included: list[int] (indices of that kind of type),
     ///   fleet_portion_min: float, fleet_portion_penalty: float
     ///   depot_capacity_active: bool, depot_capacity_penalty: float
     ///
@@ -169,8 +175,10 @@ impl RustNetwork {
         objective_kinds:  Vec<String>,
         objective_params: Vec<HashMap<String, f64>>,
         objective_included_types: Vec<Vec<usize>>,
+        objective_fleets: Vec<String>,
         objective_names:  Vec<String>,
         fleet_portion_active:   bool,
+        fleet_portion_fleet:    String,
         fleet_portion_included: Vec<usize>,
         fleet_portion_min:      f64,
         fleet_portion_penalty:  f64,
@@ -499,11 +507,12 @@ impl RustNetwork {
         let n_objectives = objective_kinds.len();
         if objective_params.len() != n_objectives
             || objective_included_types.len() != n_objectives
+            || objective_fleets.len() != n_objectives
             || objective_names.len() != n_objectives
         {
             return Err(PyValueError::new_err(
-                "objective_kinds, objective_params, objective_included_types \
-                 and objective_names must have equal lengths."
+                "objective_kinds, objective_params, objective_included_types, \
+                 objective_fleets and objective_names must have equal lengths."
             ));
         }
 
@@ -511,7 +520,10 @@ impl RustNetwork {
             .iter()
             .zip(objective_params.iter())
             .zip(objective_included_types.iter())
-            .map(|((kind, params), included)| parse_objective(kind, params, included))
+            .zip(objective_fleets.iter())
+            .map(|(((kind, params), included), fleet)| {
+                parse_objective(kind, params, included, fleet)
+            })
             .collect::<PyResult<Vec<_>>>()?;
 
         if objectives.is_empty() {
@@ -525,6 +537,7 @@ impl RustNetwork {
         // -----------------------------------------------------------------
         let constraints = ConstraintConfig {
             fleet_portion_active,
+            fleet_portion_fleet: parse_fleet_kind(&fleet_portion_fleet)?,
             fleet_portion_included,
             fleet_portion_min,
             fleet_portion_penalty,
@@ -714,8 +727,8 @@ impl RustNetwork {
         out.insert("n_vehicles".into(), n_vehicles.to_object(py));
         out.insert("n_ports".into(),    n_ports.to_object(py));
         out.insert("n_drivers".into(),  n_drivers.to_object(py));
-        out.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports));
-        out.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports));
+        out.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports, Some(sol.drivers.as_slice())));
+        out.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports, None));
         out.insert("drivers".into(),       sol.drivers.to_object(py));
 
         let tour_trips:         Vec<Vec<usize>> = sol.tours.iter().map(|t| t.trips.clone()).collect();
@@ -907,8 +920,9 @@ impl RustNetwork {
     //       driver_type : list[int], same_depot : bool
     //       fitness : list[float], penalty : float, feasible : bool,
     //       rank : int, age : int,
-    //       fleet, reserve_fleet : {"vehicles": [[int] per depot], "ports": ...}
-    //         — the whole fleet and the reserves alone, as type indices
+    //       fleet, reserve_fleet : {"vehicles": [[int] per depot], "ports": ...,
+    //         "drivers": ... (fleet only)} — the whole fleet and the reserves
+    //         alone, as type indices
     //       drivers : [[int] per depot] — driver type of each driver
     //   generations: dict[int, dict[int, dict]] — per-generation statistics
     //     keyed by generation number (0 = initial), each value is a dict
@@ -1040,8 +1054,8 @@ impl RustNetwork {
             d.insert("rank".into(),         rank_to_object(py, sol.rank));
             d.insert("age".into(),          sol.age.to_object(py));
             d.insert("feasible".into(),     sol.feasible.to_object(py));
-            d.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports));
-            d.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports));
+            d.insert("fleet".into(),         fleet_object(py, &sol.fleet_vehicles, &sol.fleet_ports, Some(sol.drivers.as_slice())));
+            d.insert("reserve_fleet".into(), fleet_object(py, &sol.reserve_vehicles, &sol.reserve_ports, None));
             d.insert("drivers".into(),       sol.drivers.to_object(py));
             d
         }).collect();
@@ -1207,12 +1221,21 @@ fn insert_genes(py: Python<'_>, d: &mut HashMap<String, PyObject>, sol: &Solutio
     d.insert("same_depot".into(),   sol.same_depot.to_object(py));
 }
 
-/// A fleet as {"vehicles": [[type_idx, ...] per depot], "ports": [...]}
-/// (Python's Solution.fleet / reserve_fleet, with indices in place of names).
-fn fleet_object(py: Python<'_>, vehicles: &[Vec<usize>], ports: &[Vec<usize>]) -> PyObject {
+/// A fleet as {"vehicles": [[type_idx, ...] per depot], "ports": [...],
+/// "drivers": [...]} (Python's Solution.fleet / reserve_fleet, with indices
+/// in place of names). The reserve fleet has no drivers, so pass None.
+fn fleet_object(
+    py:       Python<'_>,
+    vehicles: &[Vec<usize>],
+    ports:    &[Vec<usize>],
+    drivers:  Option<&[Vec<usize>]>,
+) -> PyObject {
     let mut fleet: HashMap<&str, &[Vec<usize>]> = HashMap::new();
     fleet.insert("vehicles", vehicles);
     fleet.insert("ports", ports);
+    if let Some(drivers) = drivers {
+        fleet.insert("drivers", drivers);
+    }
     fleet.to_object(py)
 }
 
@@ -1278,6 +1301,7 @@ fn parse_objective(
     kind: &str,
     params: &HashMap<String, f64>,
     included: &[usize],
+    fleet: &str,
 ) -> PyResult<ObjectiveKind> {
     match kind {
         "Capital" => Ok(ObjectiveKind::Capital {
@@ -1288,6 +1312,7 @@ fn parse_objective(
             discount_rate:        params.get("discount_rate").copied().unwrap_or(0.0),
         }),
         "FleetPortion" => Ok(ObjectiveKind::FleetPortion {
+            fleet:    parse_fleet_kind(fleet)?,
             included: included.to_vec(),
         }),
         "TripPortion" => Ok(ObjectiveKind::TripPortion {
@@ -1300,6 +1325,20 @@ fn parse_objective(
         other => Err(PyValueError::new_err(format!(
             "Unknown objective kind '{}'. Valid kinds: Capital, Operational, FleetPortion, \
              TripPortion, TotalCost",
+            other
+        ))),
+    }
+}
+
+/// Part of the fleet named by Python's `fleet` argument of Fleet_Portion /
+/// Minimize_Fleet_Portion.
+fn parse_fleet_kind(fleet: &str) -> PyResult<FleetKind> {
+    match fleet {
+        "vehicles" => Ok(FleetKind::Vehicles),
+        "ports"    => Ok(FleetKind::Ports),
+        "drivers"  => Ok(FleetKind::Drivers),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown fleet '{}'. Valid fleets: vehicles, ports, drivers",
             other
         ))),
     }

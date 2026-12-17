@@ -42,7 +42,7 @@
             "probability": 1.0,
             "size": 1
         },
-        "BEV-550": {
+        "BEV-660": {
             "type": "BEV-660",
             "supply_types": ["DC-PLUG", "DC-PANTO"],
             "driver_types": ["Driver", "Trainee"],
@@ -87,7 +87,7 @@
             "probability": 1.0,
             "size": 1
         },
-        "BEV-550-DD": {
+        "BEV-660-DD": {
             "type": "BEV-660-DD",
             "supply_types": ["DC-PLUG", "DC-PANTO"],
             "driver_types": ["Driver"],

@@ -1,0 +1,2 @@
+feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_contact_email,feed_contact_url,feed_version
+Humboldt Transit Authority,https://optibus.com/,en,20260119,20261231,frontdesk@hta.org,https://hta.org/contact/,UTC: 05-Feb-2026 23:45

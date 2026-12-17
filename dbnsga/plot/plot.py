@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 from itertools import cycle
 
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.collections import LineCollection
 from matplotlib.collections import PolyCollection
 from matplotlib.transforms import Affine2DBase
 
@@ -50,8 +51,8 @@ class Colormap():
 
     def build(self, colors, **kwargs):
 
-        self.vmin = kwargs.get('vmin', 0)
-        self.vmax = kwargs.get('vmax', 1)
+        self.vmin = kwargs.get('vmin', None)
+        self.vmax = kwargs.get('vmax', None)
         self.flip = kwargs.get('flip', False)
 
         self.norm = matplotlib.colors.Normalize(self.vmin, self.vmax)
@@ -251,3 +252,196 @@ def scatter_pie(ax, x, y, p, s, **kwargs):
     ax.autoscale_view()
 
     return collection
+
+def plot_edges(graph, ax, **kwargs):
+    # print('s')
+
+    _node = graph._node
+    _adj = graph._adj
+
+    cmap = kwargs.get('cmap', Colormap('viridis'))
+    field = kwargs.get('field', None)
+    scale = kwargs.get('scale', None)
+    selection = kwargs.get('selection', None)
+    colorbar = kwargs.get('colorbar', None)
+    kw = kwargs.get('plot', {})
+
+    if selection is None:
+
+        selection = [(s, t) for s, adj in graph._adj.items() for t in adj.keys()]
+
+    lines = []
+    values = []
+    widths = []
+
+    for edge in selection:
+
+        source, target = edge
+
+        lines.append(np.array([
+            [_node[source]['x'], _node[source]['y']],
+            [_node[target]['x'], _node[target]['y']]
+            ]))
+
+        values.append(_adj[source][target].get(field, np.nan))
+        widths.append(_adj[source][target].get(scale, None))
+
+    lines = np.array(lines)
+    values = np.array(values)
+    widths = np.array(widths)
+
+    indices = np.argsort(values)
+
+    values = values[indices]
+    lines = lines[indices]
+    widths = widths[indices]
+
+    # print(widths)
+
+    if field is not None:
+
+        kw['color'] = cmap(values)
+
+    if scale is not None:
+    
+        kw['lw'] = widths
+
+    edges_plot = LineCollection(lines, **kw)
+
+    ax.add_collection(edges_plot)
+
+    if colorbar is not None:
+
+        plot_colorbar(cmap, ax, **colorbar)
+
+    return edges_plot
+
+def plot_nodes(graph, ax, **kwargs):
+
+    cmap = kwargs.get('cmap', Colormap('viridis'))
+    field = kwargs.get('field', None)
+    scale = kwargs.get('scale', None)
+    selection = kwargs.get('selection', None)
+    colorbar = kwargs.get('colorbar', None)
+    kw = kwargs.get('plot', {})
+
+    if selection == []:
+
+        return None
+
+    if selection is None:
+
+        selection = [s for s in graph.nodes]
+
+    nodes = [graph._node[s] for s in selection]
+
+    coords = np.array([[node['x'], node['y']] for node in nodes])
+
+    sizes = np.array([v.get(scale, None) for v in nodes])
+
+    colors = np.array([v.get(field, np.nan) for v in nodes])
+    
+    try:
+
+        indices = np.argsort(colors)
+
+    except TypeError as e:
+
+        indices = list(range(len(colors)))
+
+    colors = colors[indices]
+    coords = coords[indices]
+    sizes = sizes[indices]
+
+
+    if field is not None:
+
+        kw['c'] = cmap(colors)
+
+    if scale is not None:
+
+        kw['s'] = sizes
+
+    # print(kw)
+
+    nodes_plot = ax.scatter(
+        coords[:, 0], coords[:, 1], **kw
+        )
+
+    if colorbar is not None:
+
+        # plot_colorbar(nodes_plot, ax, **colorbar)
+        plt.colorbar(nodes_plot, ax = ax, **colorbar)
+    
+    return nodes_plot
+
+def plot_labels(graph, ax, **kwargs):
+
+    field = kwargs.get('field', None)
+    selection = kwargs.get('selection', None)
+    kw = kwargs.get('plot', {})
+
+    if selection == []:
+
+        return None
+
+    if selection is None:
+
+        selection = [s for s in graph.nodes]
+
+    nodes = [graph._node[s] for s in selection]
+
+    x = np.array([node['x'] for node in nodes])
+    y = np.array([node['y'] for node in nodes])
+
+    # print(x)
+
+    values = np.array([v.get(field, '') for v in nodes])
+
+    indices = np.argsort(values)
+
+    # values = values[indices]
+    # x = x[indices]
+    # y = y[indices]
+
+    # print(y)
+
+    for idx in indices:
+        _ = ax.text(
+            x[idx], y[idx], values[idx], **kw
+            )
+
+    return None
+
+def plot_colorbar(cmap, ax, **kwargs):
+
+    sm = matplotlib.cm.ScalarMappable(cmap = cmap.cmap, norm = cmap.norm)    
+    sm.set_array([])
+
+    colorbar = plt.colorbar(sm, ax = ax, **kwargs)
+
+    return colorbar
+
+def plot_graph(graph, ax, **kwargs):
+
+    edges = kwargs.get('edges', None)
+    nodes = kwargs.get('nodes', None)
+
+    if edges is not None:
+
+        edges_plot = plot_edges(graph, ax, **edges)
+
+    else:
+
+        edges_plot = None
+
+    if nodes is not None:
+       
+        nodes_plot = plot_nodes(graph, ax, **nodes)
+
+    else:
+
+        nodes_plot = None
+
+
+    return nodes_plot, edges_plot

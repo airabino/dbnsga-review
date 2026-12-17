@@ -1,0 +1,8 @@
+depot,longitude,latitude
+Kirkland,-122.41147,37.80736
+Potrero,-122.40978,37.76365
+Presidio,-122.44679,37.78389
+Woods,-122.39155,37.75656
+Flynn,-122.41432,37.76621
+Green,-122.44639,37.71996
+Islais Creek,-122.39032,37.74848

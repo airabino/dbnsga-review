@@ -311,7 +311,7 @@ class Solution():
         for idx, (k, v) in enumerate(partner_successors.items()):
 
             # Crossover
-            if rn_crossover[idx] <= crossover_probability:
+            if rn_crossover[idx] <= crossover_probability / 2:
 
                 contribution[k] = v
                 inverse_contribution[v] = k

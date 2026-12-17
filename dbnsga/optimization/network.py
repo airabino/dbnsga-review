@@ -166,6 +166,13 @@ class Network():
         # A set of Station objects
         self.supply_types = kwargs.get('supply_types', {})
         self.supply_type_names = list(self.supply_types.keys())
+
+        for vehicle_type in self.vehicle_types.values():
+
+            vehicle_type.supply_types = [
+                d for d in vehicle_type.supply_types if d in self.supply_type_names
+                ]
+
         self.supply_type_probabilities = (
             {k: v.probability for k, v in self.supply_types.items()}
             )
@@ -179,6 +186,13 @@ class Network():
         # A set of Driver objects
         self.driver_types = kwargs.get('driver_types', {})
         self.driver_type_names = list(self.driver_types.keys())
+
+        for vehicle_type in self.vehicle_types.values():
+
+            vehicle_type.driver_types = [
+                d for d in vehicle_type.driver_types if d in self.driver_type_names
+                ]
+
         self.driver_type_probabilities = (
             {k: v.probability for k, v in self.driver_types.items()}
             )

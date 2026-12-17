@@ -283,7 +283,7 @@ def vehicles_scatter_pie(ax, population, **kwargs):
         'pad': 0.005,
         'patch': {
             'edgecolor': 'k',
-            'linewidth': .35,
+            'linewidth': .15,
             'zorder': 2,
         },
         'labels': list(p.keys()),
@@ -354,7 +354,7 @@ def ports_scatter_pie(ax, population, **kwargs):
         'pad': 0.005,
         'patch': {
             'edgecolor': 'k',
-            'linewidth': .35,
+            'linewidth': .15,
             'zorder': 2,
         },
         'labels': list(p.keys()),

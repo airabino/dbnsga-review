@@ -7,6 +7,7 @@ import time
 import json
 import osmnx
 import argparse
+import requests
 
 import numpy as np
 import pandas as pd
@@ -15,8 +16,9 @@ import networkx as nx
 from tqdm import tqdm
 from datetime import datetime
 from collections import defaultdict
+from itertools import combinations
 
-import src
+import dbnsga as src
 
 def date(components):
 
@@ -254,54 +256,54 @@ def main(**kwargs):
         **{k: 'depot' for k, v in depot.items()}
     }
 
-    '''
-    Pulling the roadmap
-    '''
+    # '''
+    # Pulling the roadmap
+    # '''
 
-    if os.path.exists(f'{directory}/roadmap.json') and (not remake_roadmap):
+    # if os.path.exists(f'{directory}/roadmap.json') and (not remake_roadmap):
 
-        print('Loading Roadmap')
+    #     print('Loading Roadmap')
 
-        roadmap = src.graph.graph_from_json(f'{directory}/roadmap.json')
+    #     roadmap = src.graph.graph_from_json(f'{directory}/roadmap.json')
 
-    else:
+    # else:
 
-        print('Building Roadmap')
+    #     print('Building Roadmap')
 
-        all_x = np.array([xi for s in shapes.values() for xi in s['longitude']])
-        all_y = np.array([xi for s in shapes.values() for xi in s['latitude']])
+    #     all_x = np.array([xi for s in shapes.values() for xi in s['longitude']])
+    #     all_y = np.array([xi for s in shapes.values() for xi in s['latitude']])
 
-        xmax, xmin, ymax, ymin = all_x.max(), all_x.min(), all_y.max(), all_y.min()
+    #     xmax, xmin, ymax, ymin = all_x.max(), all_x.min(), all_y.max(), all_y.min()
 
-        buffer = .5
+    #     buffer = .5
 
-        bbox = (
-            xmin - (xmax - xmin) * buffer,
-            ymin - (ymax - ymin) * buffer,
-            xmax + (xmax - xmin) * buffer,
-            ymax + (ymax - ymin) * buffer,
-        )
+    #     bbox = (
+    #         xmin - (xmax - xmin) * buffer,
+    #         ymin - (ymax - ymin) * buffer,
+    #         xmax + (xmax - xmin) * buffer,
+    #         ymax + (ymax - ymin) * buffer,
+    #     )
 
-        roadmap_data = osmnx.graph.graph_from_bbox(
-            bbox, network_type = 'drive', simplify = True, retain_all = False
-            )
-        roadmap_data = osmnx.routing.add_edge_speeds(roadmap_data)
-        roadmap_data = osmnx.routing.add_edge_travel_times(roadmap_data)
+    #     roadmap_data = osmnx.graph.graph_from_bbox(
+    #         bbox, network_type = 'drive', simplify = True, retain_all = False
+    #         )
+    #     roadmap_data = osmnx.routing.add_edge_speeds(roadmap_data)
+    #     roadmap_data = osmnx.routing.add_edge_travel_times(roadmap_data)
 
-        roadmap = nx.DiGraph(roadmap_data)
+    #     roadmap = nx.DiGraph(roadmap_data)
 
-        for s, t, e in roadmap.edges(data = True):
+    #     for s, t, e in roadmap.edges(data = True):
 
-            new_e = {
-                'distance': e['length'],
-                'time': e['travel_time'],
-            }
+    #         new_e = {
+    #             'distance': e['length'],
+    #             'time': e['travel_time'],
+    #         }
 
-            roadmap._adj[s][t] = new_e
+    #         roadmap._adj[s][t] = new_e
 
-        roadmap = src.graph.giant_connected_component(roadmap)
+    #     roadmap = src.graph.giant_connected_component(roadmap)
 
-        src.graph.graph_to_json(roadmap, f'{directory}/roadmap.json')
+    #     src.graph.graph_to_json(roadmap, f'{directory}/roadmap.json')
 
     '''
     Building Locations graph
@@ -317,40 +319,79 @@ def main(**kwargs):
 
         print('Building Locations graph')
 
-        kw = {
-            'objective': 'time',
-            'fields': ['time', 'distance']
-        }
+        # Unique terminal locations
+        coordinates = np.unique(list(terminal.values()), axis=0)
 
-        times = defaultdict(lambda: defaultdict(float))
-        distances = defaultdict(lambda: defaultdict(float))
+        # OSRM table API limits to 100 locations
+        if len(coordinates) > 100:
 
-        targets = list(terminal.keys())
-        target_locations = list(terminal.values())
+            chunks = [coordinates[i:i + 50] for i in range(0, len(coordinates), 50)]
 
-        for source, location in tqdm(terminal.items()):
+            responses = []
 
-            _, values, _ = src.graph.point_to_point(
-                roadmap, location, target_locations, **kw
-            )
+            for idx, jdx in combinations(list(range(len(chunks))), 2):
 
-            for idx, target in enumerate(targets):
+                batch = chunks[idx] + chunks[jdx]
+                
 
-                times[source][target] = values[idx]['time']
-                distances[source][target] = values[idx]['distance']
+                # Build the request URL
+                profile = "driving"
+                url = f"http://router.project-osrm.org/table/v1/driving/"
+                url += ''.join(f"{c[0]:.6f},{c[1]:.6f};" for c in batch)[:-1]
+                url += '?annotations=distance,duration'
+                
+                # Make the request
+                response = requests.get(url).json()
+                responses.append(response)
 
-        times = dict(times)
-        distances = dict(distances)
+        else:
+
+            chunks = [coordinates]
+
+            profile = "driving"
+            url = f"http://router.project-osrm.org/table/v1/driving/"
+            url += ''.join(f"{c[0]:.6f},{c[1]:.6f};" for c in coordinates)[:-1]
+            url += '?annotations=distance,duration'
+            
+            # Make the request
+            responses = [requests.get(url).json()]
+
+        inverse_terminal = defaultdict(list)
+
+        for k, v in terminal.items():
+            
+            inverse_terminal[v].append(k)
+
+        nodes = [(k, {'x': v[0], 'y': v[1]}) for k, v in terminal.items()]
+        edges = []
+
+        for kdx, response in enumerate(responses):
+
+            distances = response['distances']
+            durations = response['durations']
+            
+            for idx, s in enumerate(chunks[kdx]):
+                for jdx, t in enumerate(chunks[kdx]):
+            
+                    sources = inverse_terminal[tuple(s)]
+                    targets = inverse_terminal[tuple(t)]
+            
+                    for source in sources:
+                        for target in targets:
+            
+                            edges.append(
+                                (
+                                    source, target,
+                                    {
+                                        'distance': distances[idx][jdx],
+                                        'duration': durations[idx][jdx]
+                                    }
+                                )
+                            )
 
         locations = nx.DiGraph()
-        locations.add_nodes_from(
-            [(k, {'type': terminal_types[k], 'x': terminal[k][0], 'y': terminal[k][1]}) \
-            for k, v in terminal.items()]
-            )
-        locations.add_edges_from(
-            [(s, t, {'duration': times[s][t], 'distance': distances[s][t]}) \
-            for s in targets for t in targets]
-            )
+        locations.add_nodes_from(nodes)
+        locations.add_edges_from(edges)
 
         src.graph.graph_to_json(locations, f'{directory}/locations.json')
 
@@ -362,7 +403,7 @@ def main(**kwargs):
 
         print('Loading Trips graph')
 
-        trips = src.g raph.graph_from_json(f'{directory}/trips.json')
+        trips = src.graph.graph_from_json(f'{directory}/trips.json')
 
     else:
 

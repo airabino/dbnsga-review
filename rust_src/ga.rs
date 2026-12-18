@@ -325,7 +325,8 @@ fn integrate_gene(
 //
 // 1. Copy the parent's trip→trip successor links (depot targets dropped).
 // 2. Each of the partner's trip→trip links is contributed with probability
-//    crossover_probability.
+//    crossover_probability / 2. As in mutate(), the probability is halved
+//    because one contributed link tends to change two links.
 // 3. Integrate contributed links with integrate_gene().
 // 4. Trips left without a successor go to the depot sentinel.
 // 5. vehicle_type, start_depot, finish_depot, supply_type and driver_type
@@ -365,7 +366,7 @@ pub fn cross<R: Rng>(
 
     // ---- Step 3: Integrate the contribution --------------------------------
     for (k, &(source, target)) in partner_links.iter().enumerate() {
-        if rn_crossover[k] <= crossover_probability {
+        if rn_crossover[k] <= crossover_probability / 2.0 {
             integrate_gene(data, &mut succ, &mut pred, source, target);
         }
     }
